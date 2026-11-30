@@ -138,3 +138,18 @@
 - **WSL2 独立验收结果**：
   - `Debug + -Werror` & `Release (-O3) + -Werror` 零告警编译通过，`nexuskv_storage_bench --seed=1096` 实测数据稳定可复现
   - **Phase 1（单机 LSM-Tree 存储引擎）全部 7 个里程碑圆满完成！**
+
+---
+
+## Phase 2：Multi-Reactor 网络接入与 Redis RESP 协议层
+
+### M2.1：流式 `RespParser` / `RespEncoder` + `CommandDispatcher`
+- **交付文件**：
+  - `include/nexuskv/net/resp.h`、`src/net/resp.cpp`（对标 Redis RESP2 / Kvrocks：增量流式状态机支持 Multi-Bulk 数组与 Inline 文本命令，维护 `line_scan_pos_` 保持 $O(N)$ 防逐字节半包退化，二进制安全支持 `\r\n` 与 `\0`，上限防护防恶意大包 OOM，缓冲区自动紧缩，提供全套 RESP2 响应编码器）
+  - `include/nexuskv/net/command_dispatcher.h`、`src/net/command_dispatcher.cpp`（对接 `DbEngine` 支持 `PING`、`SET [SYNC]`、`GET`、`DEL`（多键精确计数）、`SCAN`（标准 `[next_cursor, [keys...]]` + `MATCH prefix*` + `COUNT`）、`INFO`、`COMMAND`、`CLIENT`、`QUIT`，并预留 `WriteHandler` 钩子供 Phase 3 Raft 复制与 `-MOVED` 重定向）
+  - `CMakeLists.txt`（加入网络源码并注册 `resp_test`）
+  - `tests/unit/resp_test.cpp`（新增 14 个用例：覆盖粘包 Pipeline、逐 1 字节极端半包、二进制安全、全部命令与 `WriteHandler` 钩子并发测试）
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：202/202 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：202/202 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：202/202 Passed（0 data races）

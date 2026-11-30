@@ -106,3 +106,13 @@
   - `Debug + -Werror`：166/166 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：166/166 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：166/166 Passed（0 data races）
+
+### M1.6b：`CompactionWorker` 分层多路归并引擎与 `FlushMemTableToL0`
+- **交付文件**：
+  - `include/nexuskv/storage/compaction.h`、`src/storage/compaction.cpp`（对标 LevelDB Leveled Compaction：L0 达阈值触发闭环重叠范围扩展；L1..Ln 按 `10x` 指数容量评分选层；非 L0 无重叠单文件支持零重写 `is_trivial_move`；K-路最小堆归并严格强制 `fill_cache=false, verify_checksums=true` 防冲刷热点缓存；自动折叠同键旧版本；安全墓碑回收（更深层无重叠才物理丢弃，否则保留防旧值复活）；输出切分与失败自动清理半成品；复用 `FlushMemTableToL0`）
+  - `CMakeLists.txt`（加入 `compaction.cpp` 并注册 `compaction_test`）
+  - `tests/unit/compaction_test.cpp`（新增 11 个用例：覆盖 MemTable 刷盘、L0 闭环扩展且零缓存污染、保留/回收墓碑双场景、Trivial Move、L1→L2 切分不重叠文件、写/读故障半成品清理）
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：177/177 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：177/177 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：177/177 Passed（0 data races）

@@ -74,6 +74,7 @@ add_library(nexuskv STATIC
   src/storage/block_cache.cpp
   src/storage/sstable.cpp
   src/storage/version_set.cpp
+  src/storage/compaction.cpp
 )
 add_library(NexusKV::nexuskv ALIAS nexuskv)
 target_compile_features(nexuskv PUBLIC cxx_std_17)
@@ -125,5 +126,6 @@ if(NEXUSKV_BUILD_TESTS)
   nexuskv_add_unit_test(block_cache_test tests/unit/block_cache_test.cpp)
   nexuskv_add_unit_test(sstable_test tests/unit/sstable_test.cpp)
   nexuskv_add_unit_test(version_set_test tests/unit/version_set_test.cpp)
+  nexuskv_add_unit_test(compaction_test tests/unit/compaction_test.cpp)
   nexuskv_add_unit_test(wal_fault_test tests/fault/wal_fault_test.cpp)
 endif()

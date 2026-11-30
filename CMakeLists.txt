@@ -1,4 +1,4 @@
-# 配置 M1.1a 的 C++17 静态库、单元测试与可选运行时检查。
+# 配置公共基础设施的 C++17 静态库、单元测试与可选运行时检查。
 # 告警和 Sanitizer 参数分别封装成接口目标，让依赖关系决定参数的传播范围。
 # 测试优先使用本机 GTest，并在运行测试时发现用例，保持构建职责清晰。
 cmake_minimum_required(VERSION 3.16)
@@ -59,17 +59,20 @@ if(NEXUSKV_ENABLE_ASAN OR NEXUSKV_ENABLE_UBSAN OR NEXUSKV_ENABLE_TSAN)
 endif()
 
 # STATIC 将公共组件打包为静态库；命名空间别名给使用方一个稳定的链接名称。
+find_package(Threads REQUIRED)
 add_library(nexuskv STATIC
   src/common/status.cpp
   src/common/options.cpp
   src/common/crc32.cpp
+  src/common/logger.cpp
+  src/common/bounded_thread_pool.cpp
 )
 add_library(NexusKV::nexuskv ALIAS nexuskv)
 target_compile_features(nexuskv PUBLIC cxx_std_17)
 target_include_directories(nexuskv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # PUBLIC 是主库及其使用方都需要的要求；PRIVATE 只约束主库自身的编译。
 target_link_libraries(nexuskv
-  PUBLIC nexuskv_sanitizers
+  PUBLIC nexuskv_sanitizers Threads::Threads
   PRIVATE nexuskv_compile_options
 )
 
@@ -91,7 +94,7 @@ if(NEXUSKV_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
   endif()
 
-  # 统一三个测试程序的链接方式，后续添加用例文件时无需重复配置。
+  # 统一各测试程序的链接方式，后续添加用例文件时无需重复配置。
   function(nexuskv_add_unit_test target_name source_file)
     add_executable(${target_name} ${source_file})
     target_link_libraries(${target_name} PRIVATE
@@ -104,4 +107,6 @@ if(NEXUSKV_BUILD_TESTS)
   nexuskv_add_unit_test(status_test tests/unit/status_test.cpp)
   nexuskv_add_unit_test(options_test tests/unit/options_test.cpp)
   nexuskv_add_unit_test(crc32_test tests/unit/crc32_test.cpp)
+  nexuskv_add_unit_test(logger_test tests/unit/logger_test.cpp)
+  nexuskv_add_unit_test(bounded_thread_pool_test tests/unit/bounded_thread_pool_test.cpp)
 endif()

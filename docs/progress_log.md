@@ -24,3 +24,14 @@
   - `ASan + UBSan + -Werror`：44/44 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：44/44 Passed（0 data races）
   - `ASan + TSan` 互斥门禁：CMake 配置阶段准确触发 `FATAL_ERROR` 拦截
+
+### M1.1b：`AsyncLogger` + `BoundedThreadPool`（复用升级 `project3` / `project1`）
+- **交付文件**：
+  - `include/nexuskv/common/logger.h`、`src/common/logger.cpp`（升级自 `project3`：支持独立可重启实例 + `Default()` 便捷单例、全状态受 `mu_` 保护消除竞态、毫秒级 `localtime_r` 时间戳、单调序号驱动的确定性 `Flush()`、按大小滚动归档 `.1..N` 及 `0` 归档截断、写入故障自动降级 `std::cerr`、满队非阻塞丢弃计数）
+  - `include/nexuskv/common/bounded_thread_pool.h`、`src/common/bounded_thread_pool.cpp`（升级自 `project1`：有界等待队列、`TrySubmit` 满队即返 `Status::Busy` 背压、`SubmitBlocking` 双条件变量阻塞等待与停机唤醒防死锁、`Enqueue` 完美转发与 `std::future` 异常传播、worker 异常隔离）
+  - `CMakeLists.txt`（新增 `Threads::Threads` 公共链接并注册新单测）
+  - `tests/unit/logger_test.cpp`、`tests/unit/bounded_thread_pool_test.cpp`（新增 22 个并发、背压、滚动与降级用例，全量中文注释）
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：66/66 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：66/66 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：66/66 Passed（0 data races）

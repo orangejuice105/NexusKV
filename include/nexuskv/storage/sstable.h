@@ -17,6 +17,8 @@
 
 namespace nexuskv {
 
+class ShardedLruCache;
+
 // 最低字节保存格式版本；磁盘上始终逐字节编码为小端序。
 constexpr std::uint64_t kSstableMagicNumber = 0x4e455855534b5601ULL;
 
@@ -83,7 +85,7 @@ class SstableBuilder {
   bool closed_ = false;
 };
 
-// Open 完成后全部共享状态只读；Get 和 NewIterator 可被任意读线程并发调用。
+// Open 完成后读取器元数据只读，共享块缓存自行加锁；Get 和 NewIterator 可并发调用。
 // 每个迭代器由一个线程独占；销毁读取器前须结束全部查询并销毁迭代器。
 class SstableReader {
  public:
@@ -95,9 +97,11 @@ class SstableReader {
 
   // verify_checksums 仅控制打开时常驻的索引块、过滤块；数据块由 ReadOptions 控制。
   // 失败时清空 out；结构及边界校验始终执行，不受 CRC 开关影响。
+  // 可选块缓存在成功打开时分配独立身份；默认不使用缓存，兼容既有调用。
   static Status Open(std::shared_ptr<FileSystem> fs, const std::string& path,
                      std::unique_ptr<SstableReader>* out,
-                     bool verify_checksums = true);
+                     bool verify_checksums = true,
+                     std::shared_ptr<ShardedLruCache> block_cache = nullptr);
   // result 必须非空；value 可为空以便只查询存在性。
   // 删除时清空 value，未命中时保持 value 原值。
   Status Get(const ReadOptions& options, std::string_view user_key,
@@ -144,7 +148,7 @@ class SstableReader {
 
  private:
   SstableReader() = default;
-  // 唯一数据块读取入口：M1.5 可在此接入分片 LRU，保持所有调用方不变。
+  // 唯一数据块读取入口：先查分片 LRU，未命中再读盘并完成全部校验。
   // 返回共享的不可变正文；各调用方独立持有引用，不共享游标或校验状态。
   Status ReadDataBlock(const BlockHandle& handle, const ReadOptions& options,
                        std::shared_ptr<const std::string>* block_data) const;
@@ -153,6 +157,8 @@ class SstableReader {
   std::shared_ptr<FileSystem> fs_;
   std::unique_ptr<RandomAccessFile> file_;
   std::uint64_t file_size_ = 0;
+  std::shared_ptr<ShardedLruCache> block_cache_;
+  std::uint64_t cache_id_ = 0;
   std::shared_ptr<const std::string> index_block_;
   std::vector<BlockHandle> data_handles_;
   std::string filter_block_;

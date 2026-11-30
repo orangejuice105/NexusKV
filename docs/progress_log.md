@@ -84,3 +84,15 @@
   - `Debug + -Werror`：146/146 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：146/146 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：146/146 Passed（0 data races）
+
+### M1.5：`ShardedLruCache`（16 分片块缓存接入 `SstableReader`）
+- **交付文件**：
+  - `include/nexuskv/storage/block_cache.h`、`src/storage/block_cache.cpp`（对标 LevelDB `ShardedLRUCache`：默认 16 分片独立互斥锁、SplitMix64 哈希路由、`(cache_id, block_offset)` 键隔离、原子 `NewId()`、防溢出容量均分与 LRU 淘汰、超大块保护、`shared_ptr<const std::string>` 淘汰防悬空、命中率/淘汰统计）
+  - `include/nexuskv/storage/sstable.h`、`src/storage/sstable.cpp`（`SstableReader::Open` 兼容扩展可选 `block_cache`，在 `ReadDataBlock` 单点接入查/填缓存，严格仅在 `fill_cache && verify_checksums` 时填充以防扫描冲刷热点与未校验污染）
+  - `CMakeLists.txt`（加入 `block_cache.cpp` 并注册 `block_cache_test`）
+  - `tests/unit/block_cache_test.cpp`（新增 10 个用例：精确 LRU 淘汰顺序、淘汰后外部 `shared_ptr` 存活安全、8 线程并发争抢 TSan 压测、热点块 100 次查询仅读盘 1 次、`fill_cache=false` 保护热点、多 Reader 共享缓存 `cache_id` 隔离）
+  - 流程图解：`docs/guides/m1_5_block_cache.md`
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：156/156 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：156/156 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：156/156 Passed（0 data races）

@@ -71,6 +71,7 @@ add_library(nexuskv STATIC
   src/storage/internal_key.cpp
   src/storage/memtable.cpp
   src/storage/bloom_filter.cpp
+  src/storage/block_cache.cpp
   src/storage/sstable.cpp
 )
 add_library(NexusKV::nexuskv ALIAS nexuskv)
@@ -120,6 +121,7 @@ if(NEXUSKV_BUILD_TESTS)
   nexuskv_add_unit_test(internal_key_test tests/unit/internal_key_test.cpp)
   nexuskv_add_unit_test(memtable_test tests/unit/memtable_test.cpp)
   nexuskv_add_unit_test(bloom_filter_test tests/unit/bloom_filter_test.cpp)
+  nexuskv_add_unit_test(block_cache_test tests/unit/block_cache_test.cpp)
   nexuskv_add_unit_test(sstable_test tests/unit/sstable_test.cpp)
   nexuskv_add_unit_test(wal_fault_test tests/fault/wal_fault_test.cpp)
 endif()

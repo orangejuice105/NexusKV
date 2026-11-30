@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "nexuskv/common/crc32.h"
+#include "nexuskv/storage/block_cache.h"
 
 namespace nexuskv {
 namespace {
@@ -343,7 +344,8 @@ std::uint64_t SstableBuilder::EntryCount() const noexcept { return entry_count_;
 
 Status SstableReader::Open(std::shared_ptr<FileSystem> fs, const std::string& path,
                            std::unique_ptr<SstableReader>* out,
-                           bool verify_checksums) {
+                           bool verify_checksums,
+                           std::shared_ptr<ShardedLruCache> block_cache) {
   if (out == nullptr) {
     return Status::InvalidArgument("SSTable 读取器输出指针为空");
   }
@@ -422,6 +424,11 @@ Status SstableReader::Open(std::shared_ptr<FileSystem> fs, const std::string& pa
     }
     reader->filter_block_ = *filter;
   }
+  // 仅为成功打开的读取器分配身份，索引块和过滤块始终沿用原有读取路径。
+  if (block_cache != nullptr) {
+    reader->block_cache_ = std::move(block_cache);
+    reader->cache_id_ = reader->block_cache_->NewId();
+  }
   *out = std::move(reader);
   return Status::OK();
 }
@@ -433,6 +440,14 @@ std::size_t SstableReader::FindIndex(std::string_view encoded_target) const {
 Status SstableReader::ReadDataBlock(
     const BlockHandle& handle, const ReadOptions& options,
     std::shared_ptr<const std::string>* block_data) const {
+  // fill_cache 只控制填充，扫描仍可复用已校验的热点块，命中时无需读盘。
+  if (block_cache_ != nullptr) {
+    auto cached = block_cache_->Lookup(cache_id_, handle.offset);
+    if (cached) {
+      *block_data = std::move(cached);
+      return Status::OK();
+    }
+  }
   Status status = ReadBlock(*file_, handle, options.verify_checksums, block_data);
   if (!status.ok()) {
     return status;
@@ -456,6 +471,10 @@ Status SstableReader::ReadDataBlock(
                           EntryAt(block, 0U).key) >= 0)) {
     block_data->reset();
     return Status::Corruption("SSTable 数据块键范围与索引不一致");
+  }
+  // 完成 CRC、结构和键范围校验后才能填充，关闭 CRC 的读取不得污染共享缓存。
+  if (block_cache_ != nullptr && options.fill_cache && options.verify_checksums) {
+    block_cache_->Insert(cache_id_, handle.offset, *block_data);
   }
   return Status::OK();
 }

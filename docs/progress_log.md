@@ -116,3 +116,15 @@
   - `Debug + -Werror`：177/177 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：177/177 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：177/177 Passed（0 data races）
+
+### M1.6c：`DbEngine` 顶层完整单机 LSM-Tree 闭环与强杀崩溃恢复
+- **交付文件**：
+  - `include/nexuskv/storage/db_engine.h`、`src/storage/db_engine.cpp`（严格锁序 `write_mu_ -> version_mu_ -> meta_mu_` 零死锁；串行写路径 `Put/Delete` 含 Write Stall 与安全 WAL 轮转；读路径短锁抓取一致快照 `{active_mem_, immutable_mem_, version, seq}` 后全程无锁 `Get` 与最小堆归并 `Scan`；后台 `BackgroundFlush` 坚持在 MANIFEST 持久化后才删旧 WAL；`BackgroundCompaction` 支持级联合并；启动恢复完整重放未归档 WAL 截断半写尾部、去重已落盘序号并清理旧 WAL/孤儿 SSTable）
+  - `CMakeLists.txt`（加入 `db_engine.cpp` 并注册 `db_engine_test` 与 `db_engine_fault_test`）
+  - `tests/unit/db_engine_test.cpp`、`tests/fault/db_engine_fault_test.cpp`（新增 11 个集成与故障恢复用例：覆盖多次 Flush + 自动/手动 Compaction 对照 `std::map` 黄金模型、BlockCache 热点加速、2 写 + 3 读/扫并发压测、`FaultInjectionFs` 掉电零丢失、尾部半写截断重开、孤儿文件清理、以及 `fork() + kill(SIGKILL)` 真强杀子进程恢复零丢失验证）
+- **Review 拦截与修正记录**：
+  1. 补齐 `DbEngine::Get(std::string_view key, std::string* value)` 两参数便捷重载，与 `Put`/`Delete` 接口对称。
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：188/188 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：188/188 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：188/188 Passed（0 data races，含 `SIGKILL` 强杀恢复）

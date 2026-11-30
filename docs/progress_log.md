@@ -49,3 +49,14 @@
   - `Debug + -Werror`：85/85 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：85/85 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：85/85 Passed（0 data races）
+
+### M1.2：`WriteAheadLog` 预写日志、双刷盘策略与崩溃恢复
+- **交付文件**：
+  - `include/nexuskv/storage/wal.h`、`src/storage/wal.cpp`（全小端序二进制帧 `[MaskedCRC 4B | PayloadLen 4B | Type 1B | SeqNo 8B | KeyLen 4B | ValLen 4B | Key | Value]`、分段 `crc32::Extend` + `Mask`、`WalWriter` 双刷盘策略 `kSyncEveryWrite` / `kPeriodicFlush` + `force_sync` + 故障后 `failure_` 锁存防二次污染、`WalReader::Recover` 严格区分“尾部半写/尾部撕裂写截断恢复 + `WARN` 日志”与“文件中间损坏返回 `Status::Corruption`”）
+  - `CMakeLists.txt`（加入 `src/storage/wal.cpp` 并注册 `wal_test` 与 `wal_fault_test`）
+  - `tests/unit/wal_test.cpp`、`tests/fault/wal_fault_test.cpp`（新增 23 个单元与故障注入用例：覆盖帧头/负载头/正文三处部分写截断与重开追加、两种刷盘策略掉电模拟、单比特中间篡改拦截与 `AsyncLogger` WARN 日志验收）
+  - 流程图解：`docs/guides/m1_2_wal.md`
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：108/108 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：108/108 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：108/108 Passed（0 data races）

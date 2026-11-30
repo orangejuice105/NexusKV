@@ -128,3 +128,13 @@
   - `Debug + -Werror`：188/188 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：188/188 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：188/188 Passed（0 data races，含 `SIGKILL` 强杀恢复）
+
+### M1.7：单机微基准压测工具与 Phase 1 全景架构文档
+- **交付文件**：
+  - `benchmarks/storage_bench.cpp`（固定默认种子 `1096`，覆盖 `WalSyncPolicy`、`BlockCache`、`BloomFilter`、`Scan_100` 四组对比微基准，输出精确 OPS、逻辑带宽与 P50/P95/P99 微秒延迟）
+  - `CMakeLists.txt`（新增 `NEXUSKV_BUILD_BENCHMARKS` 开关与 `nexuskv_storage_bench` 目标）
+  - `docs/benchmarks.md`（记录 WSL2 Release `-O3` 实测基线：`PeriodicFlush` 31.7 万 ops/s 提速 511.9x；16 分片 `BlockCache` 131.7 万 ops/s 提速 12.5x、命中率 96.01%；`BloomFilter` 434.3 万 ops/s 提速 42.9x）
+  - `docs/guides/phase1_storage_engine.md`（Phase 1 端到端全景流程图：模块依赖、写路径/Write Stall/后台 Flush+Compaction、无锁读快照、崩溃恢复与单向锁序铁律）
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror` & `Release (-O3) + -Werror` 零告警编译通过，`nexuskv_storage_bench --seed=1096` 实测数据稳定可复现
+  - **Phase 1（单机 LSM-Tree 存储引擎）全部 7 个里程碑圆满完成！**

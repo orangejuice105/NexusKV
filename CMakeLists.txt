@@ -10,6 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(NEXUSKV_BUILD_TESTS "Build NexusKV unit tests" ON)
+option(NEXUSKV_BUILD_BENCHMARKS "Build NexusKV benchmarks" ON)
 option(NEXUSKV_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(NEXUSKV_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
 option(NEXUSKV_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
@@ -85,6 +86,13 @@ target_link_libraries(nexuskv
   PUBLIC nexuskv_sanitizers Threads::Threads
   PRIVATE nexuskv_compile_options
 )
+
+# 微基准独立于单元测试，关闭测试时也可单独构建。
+if(NEXUSKV_BUILD_BENCHMARKS)
+  add_executable(nexuskv_storage_bench benchmarks/storage_bench.cpp)
+  target_link_libraries(nexuskv_storage_bench PRIVATE
+    nexuskv nexuskv_compile_options)
+endif()
 
 if(NEXUSKV_BUILD_TESTS)
   include(CTest)

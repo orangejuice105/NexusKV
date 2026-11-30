@@ -66,6 +66,7 @@ add_library(nexuskv STATIC
   src/common/crc32.cpp
   src/common/logger.cpp
   src/common/bounded_thread_pool.cpp
+  src/common/file_system.cpp
 )
 add_library(NexusKV::nexuskv ALIAS nexuskv)
 target_compile_features(nexuskv PUBLIC cxx_std_17)
@@ -109,4 +110,5 @@ if(NEXUSKV_BUILD_TESTS)
   nexuskv_add_unit_test(crc32_test tests/unit/crc32_test.cpp)
   nexuskv_add_unit_test(logger_test tests/unit/logger_test.cpp)
   nexuskv_add_unit_test(bounded_thread_pool_test tests/unit/bounded_thread_pool_test.cpp)
+  nexuskv_add_unit_test(file_system_test tests/unit/file_system_test.cpp)
 endif()

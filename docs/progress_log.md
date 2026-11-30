@@ -35,3 +35,17 @@
   - `Debug + -Werror`：66/66 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：66/66 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：66/66 Passed（0 data races）
+
+### M1.1c：`FileSystem` + `PosixFileSystem` + `FaultInjectionFs`
+- **交付文件**：
+  - `include/nexuskv/common/file_system.h`、`src/common/file_system.cpp`（对标 LevelDB `Env` / RocksDB `FaultInjectionTestFS`：三大文件抽象句柄 `SequentialFile` / `RandomAccessFile` / `WritableFile`、`PosixFileSystem` 含 `O_CLOEXEC` / `EINTR` 重试 / 64 KiB 写缓冲 / 多线程无锁 `pread` / `fdatasync` / `SyncDir`、`FaultInjectionFs` 装饰器支持按路径与调用次数注入全失败/部分写/读/Sync/Rename 故障及 `DropUnsyncedData()` 精确模拟掉电回滚未 `Sync` 缓冲）
+  - `include/nexuskv/common/options.h`（为 `DbOptions` 增加 `std::shared_ptr<FileSystem> file_system` 注入点）
+  - `CMakeLists.txt`（加入 `file_system.cpp` 并注册 `file_system_test`）
+  - `tests/unit/file_system_test.cpp`（新增 19 个 POSIX 与故障注入/掉电模拟单测，全量中文注释）
+  - 流程图解：`docs/guides/m1_1bc_infra_and_fs.md`
+- **Review 拦截与修正记录**：
+  1. WSL2 GCC 11 `-Werror` 捕获 `std::unique_ptr<DIR, decltype(&::closedir)>` 的 `-Wignored-attributes` 告警，已打回替换为零开销无状态删除器 `DirCloser`。
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：85/85 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：85/85 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：85/85 Passed（0 data races）

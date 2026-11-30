@@ -6,10 +6,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 #include "nexuskv/common/status.h"
 
 namespace nexuskv {
+
+class FileSystem;
 
 // WAL 是预写日志，用于恢复尚未落入数据文件的写入；同步策略决定持久化时机。
 enum class WalSyncPolicy : std::uint8_t {
@@ -53,6 +56,9 @@ struct DbOptions {
   std::size_t max_background_threads = 2;
   // 等待执行的后台任务数量上限，限制队列积压。
   std::size_t max_background_queue_size = 64;
+
+  // 默认 nullptr 时引擎自动使用 PosixFileSystem；单测与故障测试可注入 FaultInjectionFs。
+  std::shared_ptr<FileSystem> file_system = nullptr;
 
   // 只检查参数并返回第一个错误，不修改配置；调用方可用 Status 了解具体字段。
   Status Validate() const;

@@ -96,3 +96,13 @@
   - `Debug + -Werror`：156/156 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：156/156 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：156/156 Passed（0 data races）
+
+### M1.6a：`VersionSet` 与原子 `MANIFEST` 元数据管理
+- **交付文件**：
+  - `include/nexuskv/storage/version_set.h`、`src/storage/version_set.cpp`（对标 LevelDB `VersionSet`：不可变 `Version` 快照支持无锁并发 `Get`（L0 按编号降序遍历、L1..Ln 二分定位）；完整快照型 `MANIFEST` 带 8B 魔数 + Masked CRC32C，经 `MANIFEST.tmp -> Sync -> Rename -> SyncDir` 原子切换与 rename 前完整回滚；`LiveTable` 采用 `std::shared_ptr` 别名构造绑定 `FileDeleter`，保证废弃 `.sst` 文件在最后一个旧 `Version` 读引用归零时才先关句柄再物理删盘，配合 `retired_tables_` 防编号复用与跨层零拷贝移动）
+  - `CMakeLists.txt`（加入 `version_set.cpp` 并注册 `version_set_test`）
+  - `tests/unit/version_set_test.cpp`（新增 10 个用例：空库初始化、多层元数据重启恢复、L0/L1 查询与墓碑遮蔽、引用计数延迟删文件验收、跨层移动保盘、`FaultInjectionFs` 注入 rename 失败回滚、单比特 MANIFEST 损坏拦截）
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：166/166 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：166/166 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：166/166 Passed（0 data races）

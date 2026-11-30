@@ -1,0 +1,20 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Runtime / test artifacts
+*.log
+*.log.*
+*.sst
+*.wal
+MANIFEST*
+*.tmp
+Testing/

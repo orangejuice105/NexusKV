@@ -60,3 +60,15 @@
   - `Debug + -Werror`：108/108 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：108/108 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：108/108 Passed（0 data races）
+
+### M1.3：`InternalKey` + `SkipListMemTable`（无锁并发读跳表与迭代器）
+- **交付文件**：
+  - `include/nexuskv/storage/internal_key.h`、`src/storage/internal_key.cpp`（对标 LevelDB `dbformat`：高 56 位 `seq_no` + 低 8 位 `ValueType(kDelete=0, kPut=1)` 小端打包、`InternalKeyComparator` 先按 `user_key` 升序再按 `tag` 降序、快照查找键 `EncodeLookupKey`）
+  - `include/nexuskv/storage/memtable.h`、`src/storage/memtable.cpp`（对标 LevelDB 单写多读无锁读 `SkipList`：`kMaxHeight=12`、`kBranching=4`、全堆分配先于发布保异常安全、自底向上 `memory_order_release` 发布 + 读端 `memory_order_acquire`、三态查找 `LookupResult(kNotPresent/kFound/kDeleted)`、快照读与有序并发迭代器 `Iterator`）
+  - `CMakeLists.txt`（加入 `internal_key.cpp` / `memtable.cpp` 并注册单测）
+  - `tests/unit/internal_key_test.cpp`、`tests/unit/memtable_test.cpp`（新增 17 个用例：含 3000 次随机 Put/Delete 对照 `std::map` 黄金参考模型全量核验、8192 写 + 4 读线程无锁并发 TSan 压测）
+  - 流程图解：`docs/guides/m1_3_memtable.md`
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：125/125 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：125/125 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：125/125 Passed（0 data races）

@@ -72,3 +72,15 @@
   - `Debug + -Werror`：125/125 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：125/125 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：125/125 Passed（0 data races）
+
+### M1.4：`BloomFilter` + `SstableBuilder` / `SstableReader`
+- **交付文件**：
+  - `include/nexuskv/storage/bloom_filter.h`、`src/storage/bloom_filter.cpp`（对标 LevelDB `util/bloom.cc`：Murmur-like 32 位哈希 + Kirsch-Mitzenmacher 双哈希、`[bitmap][k]` 序列化、`BloomFilterBuilder` 相邻 `user_key` 自动去重）
+  - `include/nexuskv/storage/sstable.h`、`src/storage/sstable.cpp`（对标 LevelDB SSTable 磁盘结构：`DataBlock` + 可选 `FilterBlock` + `IndexBlock` + 48B 定长 `Footer`；块内附带 `Offsets` 偏移数组支持 $O(\log M)$ 二分查找；全块 Masked CRC32C 校验 + 严格块边界与有序性校验；预留 `ReadDataBlock` 单点供 M1.5 无侵入接入块缓存；并发无锁读与独立有序迭代器）
+  - `CMakeLists.txt`（加入 `bloom_filter.cpp` / `sstable.cpp` 并注册单测）
+  - `tests/unit/bloom_filter_test.cpp`、`tests/unit/sstable_test.cpp`（新增 21 个用例：含 10 万 KV 落盘读回与顺序迭代 100% 准确、1 万次不存在键点查实际读盘率 `<= 1.5%`、跨块同键多版本快照读、Footer/DataBlock/IndexBlock 篡改检测、4 线程并发读 TSan 压测）
+  - 流程图解：`docs/guides/m1_4_sstable.md`
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：146/146 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：146/146 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：146/146 Passed（0 data races）

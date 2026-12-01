@@ -179,3 +179,18 @@
   - `ASan + UBSan + -Werror`：218/218 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：218/218 Passed（0 data races）
   - **Phase 2（Multi-Reactor 网络层与 Redis RESP 协议）全部里程碑圆满完成！**
+
+---
+
+## Phase 3：3 节点 Raft 分布式集群
+
+### M3.1：`BinaryFrameCodec` 轻量二进制帧 + Raft RPC 编解码 + `RaftLogStore` 持久化
+- **交付文件**：
+  - `include/nexuskv/raft/binary_frame.h`、`src/raft/binary_frame.cpp`（20B 定长小端头部 `Magic("NXRF")/Version/MsgType/RequestId/BodyLen` + Payload + 4B Masked CRC32C；流式 `BinaryFrameDecoder` 处理粘包、逐字节半包、恶意超大长度与错误锁存；完整实现 `RequestVote`、`AppendEntries` 及二进制安全 `RaftKvCommand(SET/DEL)` 编解码）
+  - `include/nexuskv/raft/raft_log_store.h`、`src/raft/raft_log_store.cpp`（对标 Raft Figure 2 三项持久状态：元数据 `raft_meta` 走 `tmp -> Sync -> Close -> Rename -> SyncDir` 原子替换且防任期回退/同任期改票；1-based `raft_log.wal` 支持批量 `Sync`、冲突后缀物理 `TruncateSuffix`、尾部半写截断恢复及中间篡改检测防静默丢数）
+  - `CMakeLists.txt`（加入 `binary_frame.cpp`、`raft_log_store.cpp` 并注册 `raft_storage_test`）
+  - `tests/unit/raft_storage_test.cpp`（新增 10 个用例，含 `FaultInjectionFs` 掉电与 rename 失败、逐字节半写截断、中间损坏拒绝）
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：228/228 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：228/228 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：228/228 Passed（0 data races）

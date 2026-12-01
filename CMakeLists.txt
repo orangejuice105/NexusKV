@@ -79,6 +79,8 @@ add_library(nexuskv STATIC
   src/storage/db_engine.cpp
   src/net/resp.cpp
   src/net/command_dispatcher.cpp
+  src/net/timing_wheel.cpp
+  src/net/event_loop.cpp
 )
 add_library(NexusKV::nexuskv ALIAS nexuskv)
 target_compile_features(nexuskv PUBLIC cxx_std_17)
@@ -140,6 +142,7 @@ if(NEXUSKV_BUILD_TESTS)
   nexuskv_add_unit_test(compaction_test tests/unit/compaction_test.cpp)
   nexuskv_add_unit_test(db_engine_test tests/unit/db_engine_test.cpp)
   nexuskv_add_unit_test(resp_test tests/unit/resp_test.cpp)
+  nexuskv_add_unit_test(event_loop_test tests/unit/event_loop_test.cpp)
   nexuskv_add_unit_test(wal_fault_test tests/fault/wal_fault_test.cpp)
   nexuskv_add_unit_test(db_engine_fault_test tests/fault/db_engine_fault_test.cpp)
 endif()

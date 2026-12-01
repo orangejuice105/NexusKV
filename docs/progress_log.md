@@ -153,3 +153,14 @@
   - `Debug + -Werror`：202/202 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：202/202 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：202/202 Passed（0 data races）
+
+### M2.2：$O(1)$ `TimingWheel` + Linux `epoll`/`eventfd`/`timerfd` `EventLoop`
+- **交付文件**：
+  - `include/nexuskv/net/timing_wheel.h`、`src/net/timing_wheel.cpp`（对标 Muduo 单线程时间轮：哈希定位 + 链表 `splice` 实现 $O(1)$ `Add`/`Touch`/`Remove`，`Tick()` 先摘除到期条目再执行回调支持安全重入）
+  - `include/nexuskv/net/event_loop.h`、`src/net/event_loop.cpp`（对标 Muduo One-Loop-Per-Thread：`epoll_create1(EPOLL_CLOEXEC)` + `eventfd` 跨线程无锁安全唤醒 + `timerfd` 毫秒级周期定时；每批次构造 `shared_ptr<Channel>` 快照防回调自删 UAF；紧凑 `epoll_event` 值拷贝防 UBSan 未对齐；粘性 `Quit()` 启动前调用不死锁并排空嵌套 pending 任务）
+  - `CMakeLists.txt`（加入 `timing_wheel.cpp`、`event_loop.cpp` 并注册 `event_loop_test`）
+  - `tests/unit/event_loop_test.cpp`（新增 10 个用例：涵盖时间轮精确到期/续命/重入、pipe 读写与回调自删防 UAF、4 生产者并发投递 2000 回调 TSan 零竞争、`timerfd` 驱动时间轮与启动前 `Quit()`）
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：212/212 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：212/212 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：212/212 Passed（0 data races）

@@ -164,3 +164,18 @@
   - `Debug + -Werror`：212/212 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：212/212 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：212/212 Passed（0 data races）
+
+### M2.3：Multi-Reactor `TcpServer` + `RespServer` + `nexuskv_server` 与端到端压测
+- **交付文件**：
+  - `include/nexuskv/net/tcp_server.h`、`src/net/tcp_server.cpp`（通用可复用 Multi-Reactor 服务端：`MainReactor` `accept4(SOCK_NONBLOCK|SOCK_CLOEXEC)` + `TCP_NODELAY` + `EMFILE` 退避恢复 + `signalfd` 信号停机 + Round-Robin 派发至 `SubReactor` 线程池；每个 `SubReactor` 独占 `EventLoop` 与 `TimingWheel` 实现空闲连接自动断连；慢连接输出缓冲上限保护与优雅写后关断 `ShutdownAfterWrite`）
+  - `include/nexuskv/net/resp_server.h`、`src/net/resp_server.cpp`（组装 `TcpServer` + 每连接独立 `RespParser` + `CommandDispatcher`，自动合并单次读到的 Pipeline 多命令响应并支持注入 Phase 3 Raft `WriteHandler`）
+  - `src/server/nexuskv_server_main.cpp`（独立服务端进程 `nexuskv_server`，支持 `--host`/`--port`/`--data-dir`/`--io-threads`/`--wal-sync`/`--idle-timeout-ms`，`signalfd` 优雅刷盘退出）
+  - `tests/integration/resp_server_test.cpp`（6 个真实回环 TCP 集成测试：重启持久化、20 命令 Pipeline 与逐 1 字节极端半包、协议错误断连、时间轮空闲踢出与保活对比、4 SubReactor 8 并发客户端 4,800 次往返压测、`-MOVED` 重定向钩子）
+  - `benchmarks/resp_bench.py`（零依赖 Python 3 原生 TCP RESP2 压测脚本）
+  - `docs/benchmarks.md`（追加 Phase 2 Release 实测：`pipeline=16` 下 PING 87,510 QPS / SET 72,107 QPS / GET 83,576 QPS，`SIGTERM` 优雅退出码 0）
+  - 流程图解：`docs/guides/phase2_network_resp.md`
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：218/218 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：218/218 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：218/218 Passed（0 data races）
+  - **Phase 2（Multi-Reactor 网络层与 Redis RESP 协议）全部里程碑圆满完成！**

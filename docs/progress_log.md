@@ -194,3 +194,15 @@
   - `Debug + -Werror`：228/228 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：228/228 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：228/228 Passed（0 data races）
+
+### M3.2：复用 Multi-Reactor 的 `PeerRpc` + MIT 6.824 / Raft Figure 2 共识核心 `RaftNode`
+- **交付文件**：
+  - `include/nexuskv/raft/peer_rpc.h`、`src/raft/peer_rpc.cpp`（`PeerRpcServer` 直接复用 Phase 2 `TcpServer` + 每连接独立 `BinaryFrameDecoder`；`PeerRpcClient` 非阻塞 `connect/send/recv` + `poll` 统一截止时间 + `request_id`/消息类型严格核验，线程安全无共享 socket 竞争）
+  - `include/nexuskv/raft/raft_node.h`、`src/raft/raft_node.cpp`（严格实现 Raft Figure 2 & Figure 8：随机选举超时、`RequestVote` 先落盘后投票与日志最新度校验、`AppendEntries` MIT 6.824 冲突快速回退与防旧短 RPC 误删后缀、Figure 8 仅当前任期日志带动多数派提交、单线程 `ApplierLoop` 顺序回放至 `DbEngine`、以及直连 Phase 2 `RespServer` 的 `MakeRespWriteHandler()` 生成精确 `-MOVED <leader_addr>` 重定向；同步适配 GCC 11 + glibc 2.35 TSan 的 `WaitUntilMonotonic` 单调切片等待）
+  - `CMakeLists.txt`（加入 `peer_rpc.cpp`、`raft_node.cpp` 并注册 `peer_rpc_test`、`raft_node_test`）
+  - `tests/unit/peer_rpc_test.cpp`（5 个真实 TCP RPC 单测：往返、4 并发线程 240 次往返、拒连快速失败、对端卡死精确超时、坏帧断连）
+  - `tests/unit/raft_node_test.cpp`（5 个共识状态机单测：单节点选举与 `SET`/`DEL` 应用、`FaultInjectionFs` 落盘失败拒票与日志最新度、冲突截断与短旧前缀保护、Follower `-MOVED` 重定向、高任期卸任唤醒在途提案）
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：238/238 Passed（0 warnings）
+  - `ASan + UBSan + -Werror`：238/238 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：238/238 Passed（0 data races）

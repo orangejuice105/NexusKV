@@ -217,3 +217,18 @@
   - `ASan + UBSan + -Werror`：`ThreeNodeCluster` 4/4 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：`ThreeNodeCluster` 4/4 Passed（0 data races）
   - **真实 3 进程 `nexuskv_server` 集群实测**：自动选主、Follower `-MOVED` 重定向、全节点同步、`SIGTERM` 杀主后自动切主与优雅退出（全部退出码 `0`）全部一次通过！
+
+### M3.4：Docker 3 节点部署编排、GitHub Actions 三套 Sanitizer CI 与全栈文档收官
+- **交付文件**：
+  - `deploy/Dockerfile`（Ubuntu 22.04 多阶段 `Release -O3 -Werror` 生产镜像，最小运行时镜像 + 非 root 用户 `nexuskv`）
+  - `deploy/docker-compose.yml`（3 节点 Raft 集群 `node1`/`node2`/`node3` 一键编排，独立持久化数据卷、`SIGTERM` 优雅退出、暴露 `6379`/`6380`/`6381`）
+  - `.github/workflows/ci.yml`（GitHub Actions 自动化 CI：`debug-werror`、`asan-ubsan`、`tsan`、`release-smoke` 4 套矩阵全覆盖）
+  - `docs/guides/phase3_raft_cluster.md`（Phase 3 全流程图解与自顶向下代码导读）
+  - `README.md`（项目总览架构图、真实压测基线表、编译验收命令、单机/3 节点/Docker 快速上手与 9 篇导读地图）
+- **WSL2 最终全量四矩阵验收结果**：
+  - `YAML 语法校验`：`deploy/docker-compose.yml` 与 `.github/workflows/ci.yml` 均通过 `yaml.safe_load` 校验
+  - `Debug + -Werror`：**242/242 Passed**（0 warnings）
+  - `ASan + UBSan + -Werror`：**242/242 Passed**（0 leaks / 0 UB）
+  - `TSan + -Werror`：**242/242 Passed**（0 data races）
+  - `Release (-O3) + -Werror`：`nexuskv_server` 与 `nexuskv_storage_bench` 零告警编通，`--seed=1096 --scale=small` 冒烟实测通过
+  - **NexusKV（Phase 1 + Phase 2 + Phase 3）全部 18 次里程碑提交圆满收官！**

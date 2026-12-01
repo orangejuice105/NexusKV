@@ -1,0 +1,97 @@
+# NexusKV 3 节点 Raft 分布式集群一键编排
+# 启动方式（在仓库根目录执行）：
+#   docker compose -f deploy/docker-compose.yml up --build
+# 宿主机直连示例（支持 redis-cli 或 python3 benchmarks/resp_bench.py）：
+#   redis-cli -h 127.0.0.1 -p 6379 PING
+#   redis-cli -h 127.0.0.1 -p 6380 SET hello world   # 若为 Follower 将返回 -MOVED 127.0.0.1:<leader_port>
+
+services:
+  node1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: nexuskv-node1
+    command:
+      - "--node-id=1"
+      - "--host=0.0.0.0"
+      - "--port=6379"
+      - "--raft-host=0.0.0.0"
+      - "--raft-port=7379"
+      - "--client-addr=127.0.0.1:6379"
+      - "--data-dir=/var/lib/nexuskv"
+      - "--io-threads=2"
+      - "--wal-sync=every"
+      - "--peers=1:node1:7379:127.0.0.1:6379,2:node2:7380:127.0.0.1:6380,3:node3:7381:127.0.0.1:6381"
+    ports:
+      - "6379:6379"
+      - "7379:7379"
+    volumes:
+      - node1_data:/var/lib/nexuskv
+    networks:
+      - nexuskv-net
+    stop_signal: SIGTERM
+    stop_grace_period: 10s
+    restart: unless-stopped
+
+  node2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: nexuskv-node2
+    command:
+      - "--node-id=2"
+      - "--host=0.0.0.0"
+      - "--port=6380"
+      - "--raft-host=0.0.0.0"
+      - "--raft-port=7380"
+      - "--client-addr=127.0.0.1:6380"
+      - "--data-dir=/var/lib/nexuskv"
+      - "--io-threads=2"
+      - "--wal-sync=every"
+      - "--peers=1:node1:7379:127.0.0.1:6379,2:node2:7380:127.0.0.1:6380,3:node3:7381:127.0.0.1:6381"
+    ports:
+      - "6380:6380"
+      - "7380:7380"
+    volumes:
+      - node2_data:/var/lib/nexuskv
+    networks:
+      - nexuskv-net
+    stop_signal: SIGTERM
+    stop_grace_period: 10s
+    restart: unless-stopped
+
+  node3:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: nexuskv-node3
+    command:
+      - "--node-id=3"
+      - "--host=0.0.0.0"
+      - "--port=6381"
+      - "--raft-host=0.0.0.0"
+      - "--raft-port=7381"
+      - "--client-addr=127.0.0.1:6381"
+      - "--data-dir=/var/lib/nexuskv"
+      - "--io-threads=2"
+      - "--wal-sync=every"
+      - "--peers=1:node1:7379:127.0.0.1:6379,2:node2:7380:127.0.0.1:6380,3:node3:7381:127.0.0.1:6381"
+    ports:
+      - "6381:6381"
+      - "7381:7381"
+    volumes:
+      - node3_data:/var/lib/nexuskv
+    networks:
+      - nexuskv-net
+    stop_signal: SIGTERM
+    stop_grace_period: 10s
+    restart: unless-stopped
+
+volumes:
+  node1_data:
+  node2_data:
+  node3_data:
+
+networks:
+  nexuskv-net:
+    driver: bridge

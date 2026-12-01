@@ -1,0 +1,73 @@
+name: NexusKV CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  debug-werror:
+    name: Debug + -Werror + CTest
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure Debug
+        run: >
+          cmake -S . -B build-debug
+          -DCMAKE_BUILD_TYPE=Debug
+          -DNEXUSKV_WERROR=ON
+      - name: Build Debug
+        run: cmake --build build-debug -j"$(nproc)"
+      - name: Run Full Test Suite
+        run: ctest --test-dir build-debug --output-on-failure
+
+  asan-ubsan:
+    name: ASan + UBSan + -Werror + CTest
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure ASan + UBSan
+        run: >
+          cmake -S . -B build-asan
+          -DCMAKE_BUILD_TYPE=Debug
+          -DNEXUSKV_ENABLE_ASAN=ON
+          -DNEXUSKV_ENABLE_UBSAN=ON
+          -DNEXUSKV_WERROR=ON
+      - name: Build ASan + UBSan
+        run: cmake --build build-asan -j"$(nproc)"
+      - name: Run Full Test Suite (ASan + UBSan)
+        run: ctest --test-dir build-asan --output-on-failure
+
+  tsan:
+    name: TSan + -Werror + CTest
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure TSan
+        run: >
+          cmake -S . -B build-tsan
+          -DCMAKE_BUILD_TYPE=Debug
+          -DNEXUSKV_ENABLE_TSAN=ON
+          -DNEXUSKV_WERROR=ON
+      - name: Build TSan
+        run: cmake --build build-tsan -j"$(nproc)"
+      - name: Run Full Test Suite (TSan)
+        # 新版 Linux 内核高熵 ASLR 与 GCC 11 TSan 影子内存映射冲突，通过进程级 setarch -R 规避。
+        run: setarch "$(uname -m)" -R ctest --test-dir build-tsan --output-on-failure
+
+  release-smoke:
+    name: Release -O3 + Benchmark Smoke
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure Release
+        run: >
+          cmake -S . -B build-release
+          -DCMAKE_BUILD_TYPE=Release
+          -DNEXUSKV_BUILD_TESTS=OFF
+          -DNEXUSKV_WERROR=ON
+      - name: Build Release Binaries
+        run: cmake --build build-release -j"$(nproc)"
+      - name: Storage Benchmark Smoke (seed=1096)
+        run: ./build-release/nexuskv_storage_bench --seed=1096 --scale=small

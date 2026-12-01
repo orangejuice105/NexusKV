@@ -159,6 +159,7 @@ if(NEXUSKV_BUILD_TESTS)
   nexuskv_add_unit_test(event_loop_test tests/unit/event_loop_test.cpp)
   # 真实 TCP 集成测试复用统一链接、告警和 Sanitizer 配置。
   nexuskv_add_unit_test(resp_server_test tests/integration/resp_server_test.cpp)
+  nexuskv_add_unit_test(raft_cluster_test tests/integration/raft_cluster_test.cpp)
   nexuskv_add_unit_test(wal_fault_test tests/fault/wal_fault_test.cpp)
   nexuskv_add_unit_test(db_engine_fault_test tests/fault/db_engine_fault_test.cpp)
 endif()

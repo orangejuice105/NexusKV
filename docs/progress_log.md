@@ -206,3 +206,14 @@
   - `Debug + -Werror`：238/238 Passed（0 warnings）
   - `ASan + UBSan + -Werror`：238/238 Passed（0 leaks / 0 UB）
   - `TSan + -Werror`：238/238 Passed（0 data races）
+
+### M3.3：`nexuskv_server` 集群 CLI 模式 + 3 节点真实 TCP Raft 集群与故障切换集成测试
+- **交付文件**：
+  - `src/server/nexuskv_server_main.cpp`（向后兼容单机模式，新增 `--node-id`、`--raft-host`、`--raft-port`、`--client-addr`、`--raft-dir`、`--peers` 集群参数；集群模式下主线程通过 `sigwait` 接管 `SIGINT`/`SIGTERM`，严格按 `raft_node->Stop() -> server.Stop() -> raft_node.reset() -> engine->Close()` 顺序停机，既防在途 `Propose` 阻塞退场又彻底杜绝 UAF）
+  - `tests/integration/raft_cluster_test.cpp`（4 个真实回环 TCP 3 节点端到端集成测试：`ElectsSingleLeaderAndReplicatesWritesOverRealRespTcp`、`FollowerRedirectsWritesWithMovedToLeader`、`KillLeaderFailoverAndOldLeaderRejoinCatchUp` 杀 Leader 故障切换与旧 Leader 重启追齐防脑裂、`MinorityCannotCommitWritesWithoutQuorum` 1/3 少数派拒绝提交）
+  - `CMakeLists.txt`（注册 `raft_cluster_test`）
+- **WSL2 独立验收结果**：
+  - `Debug + -Werror`：`ThreeNodeCluster` 4/4（连续重复 2 轮无抖动，累计 242/242 Passed，0 warnings）
+  - `ASan + UBSan + -Werror`：`ThreeNodeCluster` 4/4 Passed（0 leaks / 0 UB）
+  - `TSan + -Werror`：`ThreeNodeCluster` 4/4 Passed（0 data races）
+  - **真实 3 进程 `nexuskv_server` 集群实测**：自动选主、Follower `-MOVED` 重定向、全节点同步、`SIGTERM` 杀主后自动切主与优雅退出（全部退出码 `0`）全部一次通过！

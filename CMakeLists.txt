@@ -84,6 +84,7 @@ add_library(nexuskv STATIC
   src/net/tcp_server.cpp
   src/net/resp_server.cpp
   src/raft/binary_frame.cpp
+  src/raft/peer_rpc.cpp
   src/raft/raft_log_store.cpp
 )
 add_library(NexusKV::nexuskv ALIAS nexuskv)
@@ -152,6 +153,7 @@ if(NEXUSKV_BUILD_TESTS)
   nexuskv_add_unit_test(db_engine_test tests/unit/db_engine_test.cpp)
   nexuskv_add_unit_test(resp_test tests/unit/resp_test.cpp)
   nexuskv_add_unit_test(raft_storage_test tests/unit/raft_storage_test.cpp)
+  nexuskv_add_unit_test(peer_rpc_test tests/unit/peer_rpc_test.cpp)
   nexuskv_add_unit_test(event_loop_test tests/unit/event_loop_test.cpp)
   # 真实 TCP 集成测试复用统一链接、告警和 Sanitizer 配置。
   nexuskv_add_unit_test(resp_server_test tests/integration/resp_server_test.cpp)

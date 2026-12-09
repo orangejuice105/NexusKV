@@ -1,10 +1,10 @@
 # NexusKV 性能压测基线记录
 
-> 本文档记录 Phase 1（单机 LSM-Tree 微基准）与 Phase 2（RESP 网络端到端压测）的真实 WSL2 实测基线，所有测试均可按固定随机种子 `1096` 与对应命令一键复现。
+> 本文档记录单机 LSM-Tree 存储引擎微基准与端到端 TCP RESP 网络压测的真实 WSL2 实测基线，所有测试均可按固定随机种子 `1096` 与对应命令一键复现。
 
 ---
 
-## 一、Phase 1 单机存储引擎微基准（M1.7）
+## 一、单机 LSM-Tree 存储引擎微基准
 
 ### 1.1 测试环境与复现命令
 - **操作系统 / 内核**：WSL2 Ubuntu 22.04（`Linux 6.6.114.1-microsoft-standard-WSL2`）
@@ -40,7 +40,7 @@
 
 ---
 
-## 二、Phase 2 端到端 TCP RESP 网络压测基线（M2.3）
+## 二、端到端 TCP RESP 网络压测基线
 
 ### 2.1 测试环境与复现命令
 - **服务端**：`./build-release/nexuskv_server --host=127.0.0.1 --port=16379 --data-dir=<tmp> --io-threads=4 --wal-sync=periodic --idle-timeout-ms=60000`

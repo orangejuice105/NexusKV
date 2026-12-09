@@ -236,6 +236,4 @@ python3 benchmarks/resp_bench.py --host=127.0.0.1 --port=6379 --clients=8 --seed
 ## 文档索引
 
 - [架构设计规范](docs/design.md) — 磁盘文件格式、并发锁序、网络协议与 Raft 契约定义
-- [性能压测报告](docs/benchmarks.md) — 存储引擎微基准与 TCP RESP 端到端压测明细
-- [研发演进日志](docs/progress_log.md) — 各子系统交付清单与三套 Sanitizer 验收记录
-- [模块结构图解](docs/guides/) — 存储引擎、Multi-Reactor 网络层与 3 节点 Raft 共识流程图解
+- [性能压测报告](docs/benchmarks.md) — 存储引擎微基准与 TCP RESP 端到端压测明细与复现命令

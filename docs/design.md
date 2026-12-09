@@ -10,7 +10,7 @@
 ### 1.1 核心目标（Goals）
 1. **单机存储内核（Phase 1）**：实现经典 LevelDB/RocksDB 精简模型——`WAL` 预写日志、跳表 `MemTable`、`ImmutableMemTable`、分层有序 `SSTable`（含 `BloomFilter` 与 `ShardedLruCache`）、后台 `Compaction` 与原子 `MANIFEST` 元数据管理。
 2. **崩溃恢复与故障注入闭环**：支持可配置 WAL 刷盘模式（严格 `fsync` / 批量刷盘），记录带 `CRC32` 校验；通过可注入故障的 `FileSystem` 抽象，验证写盘中断、尾部半写截断、强杀进程后的零丢失恢复。
-3. **高性能网络与 Redis 生态兼容（Phase 2）**：复用升级现有 `Logger` 与有界 `ThreadPool`，将单线程 `epoll` 进化为 **Multi-Reactor + 时间轮超时管理**，解析 **Redis RESP 协议子集**，支持官方 `redis-cli` 交互与 `redis-benchmark` 压测。
+3. **高性能网络与 Redis 生态兼容（Phase 2）**：配套异步滚动 `AsyncLogger` 与有界 `BoundedThreadPool`，实现 **Multi-Reactor + 时间轮超时管理**，解析 **Redis RESP 协议子集**，支持官方 `redis-cli` 交互与 `redis-benchmark` 压测。
 4. **分布式强一致高可用（Phase 3）**：复用自研 Multi-Reactor + 轻量定长二进制帧实现 3 节点 **Raft 集群**（Leader 选举、日志复制、防脑裂、节点故障自动切换与数据一致验证）。
 
 ### 1.2 明确不做的事情（Non-Goals）
@@ -48,9 +48,9 @@ flowchart TD
         Man["Manifest & VersionSet (原子版本元数据)"]
     end
 
-    subgraph Common["复用与升级的基础设施"]
-        Log["AsyncLogger (复用升级自 Logger)"]
-        Pool["BoundedThreadPool (复用升级自 ThreadPool)"]
+    subgraph Common["公共基础设施"]
+        Log["AsyncLogger (异步滚动日志)"]
+        Pool["BoundedThreadPool (有界队列背压线程池)"]
         FS["FileSystem & FaultInjectionFs (故障注入抽象)"]
     end
 
@@ -93,8 +93,8 @@ NexusKV/
 │   ├── common/
 │   │   ├── status.h                # 统一错误码与 Status 返回值
 │   │   ├── options.h               # 引擎/WAL/网络/Raft 配置结构体
-│   │   ├── logger.h                # 复用升级自 project2/project3 Logger
-│   │   ├── bounded_thread_pool.h   # 复用升级自 project1 ThreadPool（新增有界队列背压）
+│   │   ├── logger.h                # 异步批量滚动日志 AsyncLogger
+│   │   ├── bounded_thread_pool.h   # 有界队列背压线程池 BoundedThreadPool
 │   │   ├── crc32.h                 # CRC32 校验工具
 │   │   └── file_system.h           # PosixFileSystem 与 FaultInjectionFs 抽象
 │   ├── storage/

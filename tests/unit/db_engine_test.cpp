@@ -2,14 +2,20 @@
 #include "nexuskv/storage/db_engine.h"
 
 #include <gtest/gtest.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -259,6 +265,98 @@ TEST_F(DbEngineTest, CloseIsIdempotentAndRejectsSubsequentOperations) {
   EXPECT_FALSE(db_->Flush().ok());
   EXPECT_FALSE(db_->Delete("key").ok());
   EXPECT_FALSE(db_->Compact().ok());
+}
+
+// 不同文件系统实例、含 .. 的路径和符号链接都应命中同一个 LOCK 文件。
+TEST_F(DbEngineTest, RejectsConcurrentDoubleOpenSameProcessAndAliasPath) {
+  ASSERT_TRUE(DbEngine::Open(path_, options_, &db_).ok());
+  const std::string link = directory_ + "/alias";
+  std::filesystem::create_directory_symlink(path_, link);
+  std::unique_ptr<DbEngine> other;
+  for (const auto& dir : {path_, path_ + "/../db/", link}) {
+    SCOPED_TRACE(dir);
+    const Status status = DbEngine::Open(dir, options_, &other);
+    ASSERT_TRUE(status.IsBusy()) << status.ToString();
+    EXPECT_NE(status.Message().find("同进程"), std::string_view::npos);
+    EXPECT_EQ(other, nullptr);
+  }
+  ASSERT_TRUE(db_->Put("key", "value").ok());
+  ASSERT_TRUE(db_->Close().ok());
+  // 特意保留原对象，确保 Close 已归还锁，不必等待析构。
+  ASSERT_TRUE(DbEngine::Open(path_, options_, &other).ok());
+  std::string value;
+  ASSERT_TRUE(other->Get("key", &value).ok());
+  EXPECT_EQ(value, "value");
+}
+
+// fork 时还没有引擎线程。子进程持锁并同步写入后通知父进程，收到管道 EOF 后直接退出。
+TEST_F(DbEngineTest, RejectsCrossProcessOpenAndRecoversAfterChildExit) {
+  int ready[2];
+  int release[2];
+  ASSERT_EQ(::pipe(ready), 0);
+  if (::pipe(release) != 0) {
+    (void)::close(ready[0]);
+    (void)::close(ready[1]);
+    FAIL() << "创建退出通知管道失败";
+  }
+  const pid_t child = ::fork();
+  if (child == 0) {
+    (void)::close(ready[0]);
+    (void)::close(release[1]);
+    if (!DbEngine::Open(path_, options_, &db_).ok() ||
+        !db_->Put("child", "synced").ok()) {
+      ::_exit(1);
+    }
+    ssize_t count;
+    do {
+      count = ::write(ready[1], "K", 1U);
+    } while (count < 0 && errno == EINTR);
+    if (count != 1) ::_exit(2);
+    char unused = 0;
+    do {
+      count = ::read(release[0], &unused, 1U);
+    } while (count < 0 && errno == EINTR);
+    ::_exit(count == 0 ? 0 : 3);  // 跳过 Close 和析构，由内核回收锁。
+  }
+  (void)::close(ready[1]);
+  (void)::close(release[0]);
+  if (child < 0) {
+    (void)::close(ready[0]);
+    (void)::close(release[1]);
+    FAIL() << "fork 失败";
+  }
+
+  // 回收子进程前不做致命断言。即使启动超时也要结束子进程并收回管道。
+  pollfd event{ready[0], POLLIN, 0};
+  int polled;
+  do {
+    polled = ::poll(&event, 1U, 30000);
+  } while (polled < 0 && errno == EINTR);
+  const bool notified = polled == 1 && (event.revents & POLLIN) != 0;
+  Status competing;
+  if (notified) {
+    competing = DbEngine::Open(path_, options_, &db_);
+  } else {
+    (void)::kill(child, SIGKILL);
+  }
+  (void)::close(ready[0]);
+  (void)::close(release[1]);
+  int exit_status = 0;
+  pid_t waited;
+  do {
+    waited = ::waitpid(child, &exit_status, 0);
+  } while (waited < 0 && errno == EINTR);
+  ASSERT_EQ(waited, child);
+  ASSERT_TRUE(WIFEXITED(exit_status));
+  ASSERT_EQ(WEXITSTATUS(exit_status), 0);
+  ASSERT_TRUE(notified);
+  ASSERT_TRUE(competing.IsBusy()) << competing.ToString();
+  EXPECT_NE(competing.Message().find("其他进程"), std::string_view::npos);
+  EXPECT_EQ(db_, nullptr);
+  ASSERT_TRUE(DbEngine::Open(path_, options_, &db_).ok());
+  std::string value;
+  ASSERT_TRUE(db_->Get("child", &value).ok());
+  EXPECT_EQ(value, "synced");
 }
 
 // 不存在目录、空目录和已有数据库分别遵守建库与拒绝覆盖选项。

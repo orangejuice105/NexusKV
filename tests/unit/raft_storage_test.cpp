@@ -186,6 +186,30 @@ TEST(RaftRpcTest, BinaryKvCommandsRoundTripAndRejectBadTypes) {
   EXPECT_TRUE(EncodeRaftKvCommand(cmd, &bytes).IsInvalidArgument());
 }
 
+// 抢锁失败的实例不能清理当前实例的临时文件。Close 后即使原对象还在也能重开。
+TEST_F(RaftStorageTest, RejectsDoubleOpenOnSameRaftDir) {
+  ASSERT_TRUE(Reopen().ok());
+  ASSERT_TRUE(store_->AppendEntries({{1, 2, "keep"}}).ok());
+  const std::string temp = dir_ + "/raft_meta.tmp";
+  std::unique_ptr<WritableFile> pending;
+  ASSERT_TRUE(fs_->NewWritableFile(temp, &pending).ok());
+  ASSERT_TRUE(pending->Close().ok());
+
+  std::unique_ptr<RaftLogStore> other;
+  const Status status = RaftLogStore::Open(fs_, dir_, &other);
+  ASSERT_TRUE(status.IsBusy()) << status.ToString();
+  EXPECT_EQ(other, nullptr);
+  bool exists = false;
+  ASSERT_TRUE(fs_->FileExists(temp, &exists).ok());
+  EXPECT_TRUE(exists);
+
+  ASSERT_TRUE(store_->Close().ok());
+  ASSERT_TRUE(RaftLogStore::Open(fs_, dir_, &other).ok());
+  ASSERT_TRUE(fs_->FileExists(temp, &exists).ok());
+  EXPECT_FALSE(exists);
+  ExpectEntries(other->EntriesFrom(1), {{1, 2, "keep"}});
+}
+
 // 投票跨重启保存，同任期禁止改票或清空，新任期可以清空后重新投票。
 TEST_F(RaftStorageTest, PersistsVoteAndPreventsDoubleVoting) {
   ASSERT_TRUE(Reopen().ok());

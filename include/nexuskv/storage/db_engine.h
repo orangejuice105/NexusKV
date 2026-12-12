@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "nexuskv/common/bounded_thread_pool.h"
+#include "nexuskv/common/file_system.h"
 #include "nexuskv/common/logger.h"
 #include "nexuskv/common/options.h"
 #include "nexuskv/common/status.h"
@@ -42,7 +43,7 @@ struct DbStats {
 // 读者仅在取得共享快照时短暂加锁，查询内存表、访问磁盘和归并均在锁外执行。
 class DbEngine {
  public:
-  // 校验配置，恢复未归档日志，并在成功后发布唯一所有权；失败时清空输出。
+  // 校验配置，独占目录后恢复日志。目录已被占用时返回 Busy，失败时清空输出。
   static Status Open(const std::string& db_dir, const DbOptions& options,
                      std::unique_ptr<DbEngine>* out);
   ~DbEngine();
@@ -115,6 +116,7 @@ class DbEngine {
   const std::string db_dir_;
   const DbOptions options_;
   const std::shared_ptr<FileSystem> fs_;
+  std::unique_ptr<FileLock> dir_lock_;  // 从恢复开始持有，直到 Close 停止全部写入。
   std::shared_ptr<ShardedLruCache> block_cache_;
   std::unique_ptr<VersionSet> versions_;
   AsyncLogger logger_;

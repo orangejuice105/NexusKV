@@ -10,11 +10,13 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <system_error>
 #include <utility>
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -24,6 +26,7 @@ namespace nexuskv {
 SequentialFile::~SequentialFile() = default;
 RandomAccessFile::~RandomAccessFile() = default;
 WritableFile::~WritableFile() = default;
+FileLock::~FileLock() = default;
 FileSystem::~FileSystem() = default;
 
 namespace {
@@ -83,6 +86,33 @@ class OwnedFd {
 int OpenFile(const std::string& path, int flags) {
   return RetryEintr([&] { return ::open(path.c_str(), flags | O_CLOEXEC, 0644); });
 }
+
+// 所有 POSIX 文件系统实例共用一张表。用打开后的设备号和 inode 识别路径别名。
+using LockId = std::pair<dev_t, ino_t>;
+std::mutex file_lock_mu;
+std::set<LockId> locked_files;
+
+class PosixFileLock final : public FileLock {
+ public:
+  // 调用者已持有 file_lock_mu 和内核锁。登记失败时由 OwnedFd 关闭描述符并解锁。
+  PosixFileLock(OwnedFd fd, LockId id) : fd_(std::move(fd)), id_(id) {
+    locked_files.insert(id_);
+  }
+  ~PosixFileLock() override {
+    std::lock_guard<std::mutex> lock(file_lock_mu);
+    locked_files.erase(id_);
+    // fork 后父子共享打开的文件描述。子进程只能关闭继承的副本，不能解除父进程的锁。
+    if (::getpid() == owner_) {
+      (void)RetryEintr([this] { return ::flock(fd_.get(), LOCK_UN); });
+    }
+    (void)fd_.Close();
+  }
+
+ private:
+  OwnedFd fd_;
+  const LockId id_;
+  const pid_t owner_ = ::getpid();
+};
 
 // 分块读取，避免调用方请求极大 n 时先分配 n 字节；错误时保留已经读到的前缀。
 Status ReadFile(int fd, const std::string& path, std::uint64_t offset,
@@ -334,6 +364,37 @@ Status PosixFileSystem::NewWritableFile(
 Status PosixFileSystem::NewAppendableFile(
     const std::string& path, std::unique_ptr<WritableFile>* result) {
   return OpenWritableFile(path, O_CREAT | O_WRONLY | O_APPEND, result);
+}
+
+Status PosixFileSystem::LockFile(const std::string& path,
+                                 std::unique_ptr<FileLock>* result) {
+  if (result == nullptr) {
+    return Status::InvalidArgument("锁句柄输出指针为空", path);
+  }
+  // 旧句柄的析构也要获取 file_lock_mu，必须在进入临界区前释放。
+  result->reset();
+  OwnedFd fd(OpenFile(path, O_CREAT | O_RDWR));
+  if (fd.get() < 0) {
+    return PosixError("open " + path, errno);
+  }
+  struct stat info {};
+  if (RetryEintr([&] { return ::fstat(fd.get(), &info); }) < 0) {
+    return PosixError("fstat " + path, errno);
+  }
+  const LockId id{info.st_dev, info.st_ino};
+  std::lock_guard<std::mutex> lock(file_lock_mu);
+  if (locked_files.count(id) != 0U) {
+    return Status::Busy("目录已被同进程其他实例锁定", path);
+  }
+  if (RetryEintr([&] { return ::flock(fd.get(), LOCK_EX | LOCK_NB); }) < 0) {
+    const int error = errno;
+    if (error == EWOULDBLOCK || error == EAGAIN) {
+      return Status::Busy("目录已被其他进程锁定", path);
+    }
+    return PosixError("flock " + path, error);
+  }
+  *result = std::make_unique<PosixFileLock>(std::move(fd), id);
+  return Status::OK();
 }
 
 Status PosixFileSystem::FileExists(const std::string& path, bool* exists) {
@@ -812,6 +873,12 @@ Status FaultInjectionFs::NewWritableFile(
 Status FaultInjectionFs::NewAppendableFile(
     const std::string& path, std::unique_ptr<WritableFile>* result) {
   return OpenWritable(path, true, result);
+}
+
+Status FaultInjectionFs::LockFile(const std::string& path,
+                                  std::unique_ptr<FileLock>* result) {
+  // 锁不参与写入计数或掉电回滚，直接沿用底层文件系统的互斥语义。
+  return state_->base_->LockFile(path, result);
 }
 
 Status FaultInjectionFs::FileExists(const std::string& path, bool* exists) {

@@ -84,6 +84,19 @@ Status DbEngine::Open(const std::string& db_dir, const DbOptions& options,
   try {
     auto fs = options.file_system ? options.file_system : NewPosixFileSystem();
     std::unique_ptr<DbEngine> engine(new DbEngine(db_dir, options, std::move(fs)));
+    if (options.create_if_missing) {
+      status = engine->fs_->CreateDirIfMissing(db_dir);
+      if (!status.ok()) return status;
+    } else {
+      // 禁止建库时，不能为了创建 LOCK 顺带创建缺失的数据库目录。
+      bool exists = false;
+      status = engine->fs_->FileExists(db_dir, &exists);
+      if (!status.ok()) return status;
+      if (!exists) return Status::NotFound("数据库目录不存在", db_dir);
+    }
+    // VersionSet::Open 也会修改 MANIFEST 和清理临时文件，必须先取得独占锁。
+    status = engine->fs_->LockFile(JoinPath(db_dir, "LOCK"), &engine->dir_lock_);
+    if (!status.ok()) return status;
     if (options.block_cache_bytes > 0U) {
       engine->block_cache_ = std::make_shared<ShardedLruCache>(
           options.block_cache_bytes, options.block_cache_shards);
@@ -204,6 +217,7 @@ Status DbEngine::Close() {
   }
   if (bg_pool_) bg_pool_->Shutdown();
   logger_.Shutdown();
+  dir_lock_.reset();  // 即使 WAL 关闭报错，也允许下一实例立即接手恢复。
   closed_ = true;
   return close_status_;
 }

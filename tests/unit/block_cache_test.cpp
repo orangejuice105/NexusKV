@@ -199,6 +199,9 @@ class CountingFileSystem final : public FileSystem {
   Status NewAppendableFile(const std::string& p, std::unique_ptr<WritableFile>* out) override {
     return base_->NewAppendableFile(p, out);
   }
+  Status LockFile(const std::string& p, std::unique_ptr<FileLock>* out) override {
+    return base_->LockFile(p, out);
+  }
   Status FileExists(const std::string& p, bool* out) override { return base_->FileExists(p, out); }
   Status GetFileSize(const std::string& p, std::uint64_t* out) override { return base_->GetFileSize(p, out); }
   Status CreateDirIfMissing(const std::string& p) override { return base_->CreateDirIfMissing(p); }

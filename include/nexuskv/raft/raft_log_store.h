@@ -24,7 +24,8 @@ class RaftLogStore {
   RaftLogStore& operator=(RaftLogStore&&) = delete;
   ~RaftLogStore();
 
-  // 创建目录、清理临时元数据并恢复日志；失败清空 out，fs/out 不能为空。
+  // 创建并独占目录后清理临时元数据、恢复日志。目录被占用时返回 Busy。
+  // 失败清空 out，fs/out 不能为空。
   // 仅尾部半写允许截断，完整记录的校验错误或不连续索引一律报 Corruption。
   static Status Open(std::shared_ptr<FileSystem> fs, const std::string& dir,
                      std::unique_ptr<RaftLogStore>* out);
@@ -58,6 +59,7 @@ class RaftLogStore {
   std::string meta_path_;
   std::string temp_path_;
   std::string log_path_;
+  std::unique_ptr<FileLock> dir_lock_;  // 恢复期间及日志写句柄存活期间均持有。
   std::unique_ptr<WritableFile> log_file_;
   std::uint64_t current_term_ = 0;
   std::optional<std::uint32_t> voted_for_;

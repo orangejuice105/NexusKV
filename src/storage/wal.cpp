@@ -2,6 +2,7 @@
 // CRC32C 只覆盖负载；Mask 与 LevelDB 一致，物理帧布局采用本项目规定的格式。
 #include "nexuskv/storage/wal.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <string_view>
@@ -15,6 +16,8 @@ namespace {
 
 constexpr std::size_t kFrameHeaderBytes = 8;
 constexpr std::size_t kPayloadHeaderBytes = 17;
+constexpr std::size_t kRecordHeaderBytes = kFrameHeaderBytes + kPayloadHeaderBytes;
+constexpr std::size_t kScanWindowBytes = 64U * 1024U;
 
 // 逐字节取低八位，再用 memcpy 保存字节表示，避开对齐和严格别名限制。
 // 模板只在本文件以无符号的 uint32_t、uint64_t 实例化。
@@ -42,6 +45,30 @@ bool IsValidType(WalRecordType type) {
   return type == WalRecordType::kDelete || type == WalRecordType::kPut;
 }
 
+// 正常重放、半写判断和后续帧扫描共用同一套固定头校验，均只需读取前 17 字节。
+struct PayloadHeader {
+  WalRecordType type;
+  std::uint32_t key_len;
+  std::uint32_t val_len;
+
+  bool IsValid(std::uint32_t payload_len) const {
+    if (payload_len < kPayloadHeaderBytes || !IsValidType(type)) {
+      return false;
+    }
+    // 先减固定头，再减 Key，避免两个 32 位长度相加回绕。
+    const std::size_t body_bytes = payload_len - kPayloadHeaderBytes;
+    return key_len <= body_bytes && val_len == body_bytes - key_len;
+  }
+};
+
+PayloadHeader DecodePayloadHeader(const char* payload) {
+  std::uint8_t type_byte = 0;
+  std::memcpy(&type_byte, payload, 1);
+  return {static_cast<WalRecordType>(type_byte),
+          DecodeLittleEndian<std::uint32_t>(payload + 9),
+          DecodeLittleEndian<std::uint32_t>(payload + 13)};
+}
+
 Status ValidateOptions(const WalOptions& options) {
   if (options.sync_policy != WalSyncPolicy::kSyncEveryWrite &&
       options.sync_policy != WalSyncPolicy::kPeriodicFlush) {
@@ -54,13 +81,14 @@ Status ValidateOptions(const WalOptions& options) {
   return Status::OK();
 }
 
-// 顺序读接口允许短读，因此循环补足；真正的 I/O 故障不能伪装成可截断的坏尾部。
-Status ReadExactly(SequentialFile* file, std::size_t length,
+// 顺序读和随机读都允许短读，因此循环补足。I/O 故障不能伪装成可截断的坏尾部。
+template <typename Read>
+Status ReadExactly(Read read, std::size_t length,
                    const std::string& path, std::string* result) {
   result->clear();
   while (result->size() < length) {
     std::string part;
-    Status status = file->Read(length - result->size(), &part);
+    Status status = read(result->size(), length - result->size(), &part);
     if (!status.ok()) {
       return status;
     }
@@ -72,6 +100,77 @@ Status ReadExactly(SequentialFile* file, std::size_t length,
     } else {
       result->append(part);
     }
+  }
+  return Status::OK();
+}
+
+Status ReadSequential(SequentialFile* file, std::size_t length,
+                      const std::string& path, std::string* result) {
+  return ReadExactly([file](std::size_t, std::size_t count, std::string* part) {
+    return file->Read(count, part);
+  }, length, path, result);
+}
+
+Status ReadAt(RandomAccessFile* file, std::uint64_t offset, std::size_t length,
+              const std::string& path, std::string* result) {
+  return ReadExactly([file, offset](std::size_t consumed, std::size_t count,
+                                    std::string* part) {
+    return file->Read(offset + consumed, count, part);
+  }, length, path, result);
+}
+
+// 帧长不在 CRC 覆盖范围内。仅在疑似坏尾部时逐字节寻找后续合法帧，不能信任坏帧的边界。
+Status HasFollowingWalRecord(FileSystem* fs, const std::string& path,
+                             std::uint64_t start_offset, std::uint64_t file_size,
+                             bool* found) {
+  *found = false;
+  std::unique_ptr<RandomAccessFile> file;
+  Status status = fs->NewRandomAccessFile(path, &file);
+  if (!status.ok()) {
+    return status;
+  }
+  std::uint64_t cursor = start_offset + 1U;
+  while (file_size - cursor >= kRecordHeaderBytes) {
+    const auto count = static_cast<std::size_t>(
+        std::min<std::uint64_t>(file_size - cursor, kScanWindowBytes));
+    std::string block;
+    status = ReadAt(file.get(), cursor, count, path, &block);
+    if (!status.ok()) {
+      return status;
+    }
+    for (std::size_t i = 0; i + kRecordHeaderBytes <= block.size(); ++i) {
+      const char* const header = block.data() + i;
+      const auto length = DecodeLittleEndian<std::uint32_t>(header + 4);
+      const std::uint64_t pos = cursor + i;
+      const char* const payload = header + kFrameHeaderBytes;
+      if (length < kPayloadHeaderBytes ||
+          length > file_size - pos - kFrameHeaderBytes ||
+          !DecodePayloadHeader(payload).IsValid(length)) {
+        continue;
+      }
+
+      // 先利用窗口内的负载，跨窗口时分段续算 CRC，避免按可疑长度分配大块内存。
+      std::size_t checked = std::min<std::size_t>(
+          length, block.size() - i - kFrameHeaderBytes);
+      std::uint32_t crc = crc32::Value(payload, checked);
+      while (checked < length) {
+        std::string part;
+        const std::size_t bytes = std::min(kScanWindowBytes, length - checked);
+        status = ReadAt(file.get(), pos + kFrameHeaderBytes + checked, bytes,
+                        path, &part);
+        if (!status.ok()) {
+          return status;
+        }
+        crc = crc32::Extend(crc, part);
+        checked += bytes;
+      }
+      if (crc32::Unmask(DecodeLittleEndian<std::uint32_t>(header)) == crc) {
+        *found = true;
+        return Status::OK();
+      }
+    }
+    // 重叠 24 字节，保证恰好跨过窗口边界的帧头和负载固定头也能完整校验。
+    cursor += block.size() - (kRecordHeaderBytes - 1U);
   }
   return Status::OK();
 }
@@ -267,7 +366,7 @@ Status WalReader::Recover(
       break;  // 帧头半写，只能是当前文件尾部。
     }
     std::string header;
-    status = ReadExactly(file.get(), kFrameHeaderBytes, path, &header);
+    status = ReadSequential(file.get(), kFrameHeaderBytes, path, &header);
     if (!status.ok()) {
       return status;
     }
@@ -280,37 +379,39 @@ Status WalReader::Recover(
       break;  // 坏长度的帧头恰好到 EOF，允许按尾部损坏处理。
     }
     if (payload_len > remaining - kFrameHeaderBytes) {
-      break;  // 帧头完整、负载半写。
+      if (remaining >= kRecordHeaderBytes) {
+        std::string fixed;
+        status = ReadSequential(file.get(), kPayloadHeaderBytes, path, &fixed);
+        if (!status.ok()) {
+          return status;
+        }
+        if (!DecodePayloadHeader(fixed.data()).IsValid(payload_len)) {
+          return Status::Corruption("WAL payload length mismatch", path);
+        }
+      }
+      break;  // 疑似半写，退出顺序重放后还要排除后续合法帧。
     }
     std::string payload;
-    status = ReadExactly(file.get(), static_cast<std::size_t>(payload_len),
-                         path, &payload);
+    status = ReadSequential(file.get(), payload_len, path, &payload);
     if (!status.ok()) {
       return status;
     }
-    std::uint8_t type_byte = 0;
-    std::memcpy(&type_byte, payload.data(), 1);
-    const auto type = static_cast<WalRecordType>(type_byte);
-    const auto key_len = DecodeLittleEndian<std::uint32_t>(payload.data() + 9);
-    const auto val_len = DecodeLittleEndian<std::uint32_t>(payload.data() + 13);
-    // 先减固定头，再减 Key，避免 32 位加法回绕把坏长度误判为合法。
-    const std::size_t body_bytes = payload.size() - kPayloadHeaderBytes;
-    const bool lengths_valid = key_len <= body_bytes &&
-                              val_len == body_bytes - key_len;
-    const bool valid = crc32::Unmask(masked_crc) == crc32::Value(payload) &&
-                       IsValidType(type) && lengths_valid;
+    const PayloadHeader fixed = DecodePayloadHeader(payload.data());
+    const bool valid = fixed.IsValid(payload_len) &&
+                       crc32::Unmask(masked_crc) == crc32::Value(payload);
     const std::uint64_t next_offset = offset + kFrameHeaderBytes + payload_len;
     if (!valid) {
       if (next_offset < file_size) {
         return Status::Corruption("WAL middle record corrupted", path);
       }
-      break;  // 只有最后一条完整外形的坏记录才允许截断。
+      break;  // 坏长度也可能恰好覆盖后续整帧并落在 EOF。
     }
     WalRecord record;
-    record.type = type;
+    record.type = fixed.type;
     record.seq_no = DecodeLittleEndian<std::uint64_t>(payload.data() + 1);
-    record.key.assign(payload.data() + kPayloadHeaderBytes, key_len);
-    record.value.assign(payload.data() + kPayloadHeaderBytes + key_len, val_len);
+    record.key.assign(payload.data() + kPayloadHeaderBytes, fixed.key_len);
+    record.value.assign(payload.data() + kPayloadHeaderBytes + fixed.key_len,
+                        fixed.val_len);
     status = on_record(record);
     if (!status.ok()) {
       return status;  // 回调失败不是磁盘损坏，不允许因此改动文件。
@@ -322,6 +423,17 @@ Status WalReader::Recover(
   }
   if (offset == file_size) {
     return Status::OK();  // 恰好 EOF，包括空文件，不属于截断恢复。
+  }
+  // 长度越过 EOF 或坏记录恰好止于 EOF 时统一复核，固定头半写也不能跳过。
+  if (file_size - offset >= kFrameHeaderBytes) {
+    bool found = false;
+    status = HasFollowingWalRecord(fs.get(), path, offset, file_size, &found);
+    if (!status.ok()) {
+      return status;
+    }
+    if (found) {
+      return Status::Corruption("WAL middle record length corrupted", path);
+    }
   }
   if (!truncate_corrupted_tail) {
     return Status::Corruption("WAL tail corrupted", path);

@@ -72,6 +72,19 @@ class WritableFile {
   WritableFile() = default;
 };
 
+// 独占锁的生命周期由句柄控制。释放时保留锁文件，避免其他实例锁住不同的 inode。
+class FileLock {
+ public:
+  FileLock(const FileLock&) = delete;
+  FileLock& operator=(const FileLock&) = delete;
+  FileLock(FileLock&&) = delete;
+  FileLock& operator=(FileLock&&) = delete;
+  virtual ~FileLock();
+
+ protected:
+  FileLock() = default;
+};
+
 // 文件系统自身允许并发调用；创建失败时清空输出句柄，所有空输出指针均非法。
 class FileSystem {
  public:
@@ -92,6 +105,9 @@ class FileSystem {
   // 创建或追加文件，通过 O_APPEND 保证每次系统写入从末尾开始。
   virtual Status NewAppendableFile(const std::string& path,
                                  std::unique_ptr<WritableFile>* result) = 0;
+  // 打开或创建锁文件，已有持有者时立即返回 Busy；销毁句柄即解锁。
+  virtual Status LockFile(const std::string& path,
+                          std::unique_ptr<FileLock>* result) = 0;
   // 路径不存在时返回 OK，并设置 exists=false；其他查询错误返回 IOError。
   virtual Status FileExists(const std::string& path, bool* exists) = 0;
   virtual Status GetFileSize(const std::string& path, std::uint64_t* size) = 0;
@@ -120,6 +136,8 @@ class PosixFileSystem final : public FileSystem {
                          std::unique_ptr<WritableFile>* result) override;
   Status NewAppendableFile(const std::string& path,
                            std::unique_ptr<WritableFile>* result) override;
+  Status LockFile(const std::string& path,
+                  std::unique_ptr<FileLock>* result) override;
   Status FileExists(const std::string& path, bool* exists) override;
   Status GetFileSize(const std::string& path, std::uint64_t* size) override;
   Status CreateDirIfMissing(const std::string& dir) override;
@@ -131,7 +149,7 @@ class PosixFileSystem final : public FileSystem {
   Status TruncateFile(const std::string& path, std::uint64_t size) override;
 };
 
-// 每次返回独立的无共享可变状态实现，使用 shared_ptr 便于注入 DbOptions。
+// 每次返回独立实例，同一进程内的所有实例共用锁文件登记表。
 std::shared_ptr<FileSystem> NewPosixFileSystem();
 
 // 包装任意文件系统；所有规则、计数、写句柄和持久化长度均受同一把 mu_ 保护。
@@ -171,6 +189,8 @@ class FaultInjectionFs final : public FileSystem {
                          std::unique_ptr<WritableFile>* result) override;
   Status NewAppendableFile(const std::string& path,
                            std::unique_ptr<WritableFile>* result) override;
+  Status LockFile(const std::string& path,
+                  std::unique_ptr<FileLock>* result) override;
   Status FileExists(const std::string& path, bool* exists) override;
   Status GetFileSize(const std::string& path, std::uint64_t* size) override;
   Status CreateDirIfMissing(const std::string& dir) override;

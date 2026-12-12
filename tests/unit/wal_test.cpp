@@ -86,6 +86,10 @@ class CountingFileSystem final : public FileSystem {
     }
     return status;
   }
+  Status LockFile(const std::string& path,
+                  std::unique_ptr<FileLock>* result) override {
+    return base_->LockFile(path, result);
+  }
   Status FileExists(const std::string& path, bool* exists) override {
     return base_->FileExists(path, exists);
   }
@@ -439,6 +443,85 @@ TEST_F(WalTest, SingleBitMiddleCorruptionsNeverTruncateFile) {
     std::string after;
     ReadBytes(&after);
     EXPECT_EQ(after, damaged);
+  }
+}
+
+// 第三帧恰好 32 字节。第二帧的长度从 19 翻到 51 时会吞掉整个第三帧，正好到 EOF。
+TEST_F(WalTest, RejectsAll32BitFlipsInMiddleRecordLengthWithoutTruncation) {
+  const std::vector<WalRecord> records = {
+      {WalRecordType::kPut, 1, "a", "v"},
+      {WalRecordType::kPut, 2, "b", "v"},
+      {WalRecordType::kPut, 3, "c", "123456"}};
+  WriteRecords(records);
+  std::string original;
+  ReadBytes(&original);
+  const auto second = static_cast<std::size_t>(FrameBytes(records[0]));
+  const auto length = static_cast<std::uint32_t>(FrameBytes(records[1]) - 8U);
+  ASSERT_EQ(original.size(), second + 8U + length + 32U);
+  for (unsigned int bit = 0; bit < 32U; ++bit) {
+    SCOPED_TRACE(bit);
+    std::string damaged = original;
+    Store32(damaged.data() + second + 4U, length ^ (std::uint32_t{1} << bit));
+    ReplaceBytes(damaged);
+    std::vector<WalRecord> actual;
+    WalRecoveryStats stats;
+    const Status status = Recover(true, &actual, &stats);
+    EXPECT_TRUE(status.IsCorruption()) << status.ToString();
+    EXPECT_EQ(stats.records_recovered, 1U);
+    EXPECT_EQ(stats.valid_bytes, second);
+    EXPECT_FALSE(stats.truncated_tail);
+    EXPECT_EQ(stats.truncated_bytes, 0U);
+    std::uint64_t size = 0;
+    ASSERT_TRUE(fs_->GetFileSize(path_, &size).ok());
+    EXPECT_EQ(size, damaged.size());
+    std::string after;
+    ReadBytes(&after);
+    EXPECT_EQ(after, damaged);
+  }
+}
+
+// 首个窗口从偏移 1 开始，末尾恰好容纳下一帧的前 24 字节，负载还需跨窗口续算 CRC。
+TEST_F(WalTest, FindsFollowingRecordAcrossScanWindowBoundary) {
+  constexpr std::size_t kWindow = 64U * 1024U;
+  constexpr std::size_t kFirstFrame = 1U + kWindow - 24U;
+  WriteRecords({{WalRecordType::kPut, 1, "", std::string(kFirstFrame - 25U, 'x')},
+                {WalRecordType::kPut, 2, "k", std::string(kWindow, 'v')}});
+  std::string damaged;
+  ReadBytes(&damaged);
+  // 同步改大外层长度和内部值长度，使固定头自洽但声明的负载越过 EOF。
+  const auto length = static_cast<std::uint32_t>(damaged.size());
+  Store32(damaged.data() + 4U, length);
+  Store32(damaged.data() + 21U, length - 17U);
+  ReplaceBytes(damaged);
+  std::vector<WalRecord> actual;
+  const Status status = Recover(true, &actual);
+  EXPECT_TRUE(status.IsCorruption()) << status.ToString();
+  EXPECT_NE(status.Message().find("WAL middle record length corrupted"),
+            std::string_view::npos);
+  std::string after;
+  ReadBytes(&after);
+  EXPECT_EQ(after, damaged);
+}
+
+// 分别让半写帧的固定头读取、后续帧扫描失败。两次都必须保留原始 I/O 错误和文件。
+TEST_F(WalTest, PropagatesTailValidationReadErrorsWithoutTruncation) {
+  WriteRecords({{WalRecordType::kPut, 1, "key", "value"}});
+  std::string partial;
+  ReadBytes(&partial);
+  ASSERT_GT(partial.size(), 26U);
+  partial.pop_back();
+  ReplaceBytes(partial);
+  auto faults = std::make_shared<FaultInjectionFs>(fs_);
+  for (const std::size_t reads : {1U, 2U}) {
+    SCOPED_TRACE(reads);
+    faults->ClearFaults();
+    faults->InjectReadError(path_, reads);
+    const Status status = WalReader::Recover(
+        faults, path_, true, nullptr, [](const WalRecord&) { return Status::OK(); });
+    EXPECT_EQ(status.ToString(), Status::IOError("injected read error", path_).ToString());
+    std::string after;
+    ReadBytes(&after);
+    EXPECT_EQ(after, partial);
   }
 }
 

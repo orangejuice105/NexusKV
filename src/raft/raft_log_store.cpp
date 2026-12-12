@@ -142,12 +142,7 @@ std::string EncodeLogRecord(const RaftLogEntry& entry) {
 }  // 匿名命名空间
 
 RaftLogStore::RaftLogStore(std::shared_ptr<FileSystem> fs, std::string dir)
-    : fs_(std::move(fs)), dir_(std::move(dir)) {
-  const std::string prefix = dir_.back() == '/' ? dir_ : dir_ + "/";
-  meta_path_ = prefix + "raft_meta";
-  temp_path_ = meta_path_ + ".tmp";
-  log_path_ = prefix + "raft_log.wal";
-}
+    : fs_(std::move(fs)), dir_(std::move(dir)) {}
 
 RaftLogStore::~RaftLogStore() { static_cast<void>(Close()); }
 
@@ -165,6 +160,15 @@ Status RaftLogStore::Open(std::shared_ptr<FileSystem> fs, const std::string& dir
   if (!status.ok()) {
     return status;
   }
+  // 未取得锁时，临时元数据可能正在由另一个实例写入，不能清理。
+  const std::string prefix = dir.back() == '/' ? dir : dir + "/";
+  status = store->fs_->LockFile(prefix + "LOCK", &store->dir_lock_);
+  if (!status.ok()) {
+    return status;
+  }
+  store->meta_path_ = prefix + "raft_meta";
+  store->temp_path_ = store->meta_path_ + ".tmp";
+  store->log_path_ = prefix + "raft_log.wal";
   bool exists = false;
   status = store->fs_->FileExists(store->temp_path_, &exists);
   if (status.ok() && exists) {
@@ -497,12 +501,15 @@ std::vector<RaftLogEntry> RaftLogStore::EntriesFrom(std::uint64_t start_index,
 }
 
 Status RaftLogStore::Close() {
-  if (log_file_ == nullptr) {
-    return Status::OK();
+  Status status;
+  if (log_file_) {
+    status = log_file_->Close();
+    log_file_.reset();
+    if (!failure_.ok()) status = failure_;
   }
-  const Status status = log_file_->Close();
-  log_file_.reset();
-  return failure_.ok() ? status : failure_;
+  // Open 在创建写句柄前也可能失败，析构时仍需归还目录锁。
+  dir_lock_.reset();
+  return status;
 }
 
 }  // 命名空间 nexuskv

@@ -8,8 +8,8 @@ namespace nexuskv {
 
 RespServer::RespServer(DbEngine* engine, const TcpServerOptions& tcp_options,
                        WriteHandler write_handler,
-                       const RespParserOptions& parser_options)
-    : dispatcher_(engine, std::move(write_handler)),
+                       const RespParserOptions& parser_options, InfoProvider raft_info_provider)
+    : dispatcher_(engine, std::move(write_handler), std::move(raft_info_provider)),
       parser_options_(parser_options), tcp_server_(tcp_options) {
   tcp_server_.SetConnectionCallback(
       [this](const std::shared_ptr<TcpConnection>& conn) { OnConnection(conn); });

@@ -6,6 +6,8 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +27,22 @@ namespace {
 // 用完整帧比较同时检查外层数组、游标类型及内部仅包含键的数组。
 std::string ScanReply(const std::string& cursor, const std::vector<std::string>& keys) {
   return "*2\r\n" + resp::EncodeBulkString(cursor) + resp::EncodeStringArray(keys);
+}
+
+// 只从非末页取出数字游标，不推断其与行号的关系。再比较整帧，检查长度和二进制键。
+std::string NextScanCursor(const std::string& reply, const std::vector<std::string>& keys) {
+  const auto length_end = reply.find("\r\n", 5U);  // 跳过 "*2\r\n$"。
+  if (length_end == std::string::npos) {
+    ADD_FAILURE() << "缺少 SCAN 游标长度行: " << reply;
+    return {};
+  }
+  std::uint64_t id = 0;
+  const auto parsed = std::from_chars(reply.data() + length_end + 2U, reply.data() + reply.size(), id);
+  EXPECT_EQ(parsed.ec, std::errc{});
+  EXPECT_NE(id, 0U);
+  const std::string cursor = std::to_string(id);
+  EXPECT_EQ(reply, ScanReply(cursor, keys));
+  return cursor;
 }
 
 // 数组请求允许空正文；只有完整请求才更新调用方的命令对象。
@@ -208,19 +226,102 @@ TEST_F(RespDispatcherTest, PingSetGetAndMultiKeyDelete) {
   EXPECT_EQ(stats.error_count, 0U);
 }
 
-// 分页完整遍历到游标 0；MATCH 在页内过滤，空结果页仍可继续遍历。
+// 在已刷盘的数据上检查分页和前缀裁剪，扫描不应把读取的数据块填入缓存。
 TEST_F(RespDispatcherTest, ScanPaginationAndPrefix) {
   for (const auto* key : {"a:1", "a:2", "b:1", "b:2", "c"})
     ASSERT_EQ(Run({"SET", key, "value"}).response, "+OK\r\n");
-  EXPECT_EQ(Run({"SCAN", "0", "COUNT", "2"}).response, ScanReply("2", {"a:1", "a:2"}));
-  EXPECT_EQ(Run({"SCAN", "2", "COUNT", "2"}).response, ScanReply("4", {"b:1", "b:2"}));
-  EXPECT_EQ(Run({"SCAN", "4", "COUNT", "2"}).response, ScanReply("0", {"c"}));
-  EXPECT_EQ(Run({"SCAN", "0", "MATCH", "b:*", "COUNT", "2"}).response, ScanReply("2", {}));
-  EXPECT_EQ(Run({"SCAN", "2", "COUNT", "2", "MATCH", "b:*"}).response, ScanReply("4", {"b:1", "b:2"}));
-  EXPECT_EQ(Run({"SCAN", "4", "MATCH", "b:*", "COUNT", "2"}).response, ScanReply("0", {}));
+  ASSERT_TRUE(db_->Flush().ok());
+  const auto cached = db_->GetStats().block_cache_stats.entry_count;
+  const auto first = NextScanCursor(Run({"SCAN", "0", "COUNT", "2"}).response, {"a:1", "a:2"});
+  const auto second = NextScanCursor(Run({"SCAN", first, "COUNT", "2"}).response, {"b:1", "b:2"});
+  EXPECT_NE(first, second);
+  EXPECT_EQ(Run({"SCAN", second, "COUNT", "2"}).response, ScanReply("0", {"c"}));
+  EXPECT_EQ(Run({"SCAN", "0", "MATCH", "b:*", "COUNT", "2"}).response,
+            ScanReply("0", {"b:1", "b:2"}));
+  const auto next = NextScanCursor(Run({"SCAN", "0", "COUNT", "1", "MATCH", "b:*"}).response,
+                                   {"b:1"});
+  EXPECT_EQ(Run({"SCAN", next, "MATCH", "b:*", "COUNT", "1"}).response, ScanReply("0", {"b:2"}));
   EXPECT_EQ(Run({"sCaN", "0", "mAtCh", "a:*"}).response, ScanReply("0", {"a:1", "a:2"}));
-  EXPECT_EQ(Run({"SCAN", "9"}).response, ScanReply("0", {}));
+  EXPECT_EQ(Run({"SCAN", "0", "MATCH", "absent*"}).response, ScanReply("0", {}));
   EXPECT_EQ(dispatcher_->GetStats().scan_count, 8U);
+  EXPECT_EQ(db_->GetStats().block_cache_stats.entry_count, cached);
+}
+
+// 删除已经返回的 a 会让 b 的行号前移，续扫仍应从 b 开始。
+TEST_F(RespDispatcherTest, ScanDeleteDoesNotSkipExistingKeys) {
+  for (const auto* key : {"a", "b", "c"})
+    ASSERT_EQ(Run({"SET", key, "value"}).response, "+OK\r\n");
+  const auto first = NextScanCursor(Run({"SCAN", "0", "COUNT", "1"}).response, {"a"});
+  ASSERT_EQ(Run({"DEL", "a"}).response, ":1\r\n");
+  const auto second = NextScanCursor(Run({"SCAN", first, "COUNT", "1"}).response, {"b"});
+  EXPECT_EQ(Run({"SCAN", first}).response, "-ERR invalid or expired cursor\r\n");
+  EXPECT_EQ(Run({"SCAN", second, "COUNT", "1"}).response, ScanReply("0", {"c"}));
+}
+
+TEST_F(RespDispatcherTest, ScanEdgeCasesBinaryAllFfPrefixAndExpiredCursor) {
+  const std::string binary("a\0b", 3U);
+  const std::string carry = "a\xff";
+  const std::string ff = "\xff\xff";
+  const std::vector<std::string> keys{"", binary, carry, carry + "x", "b", ff, ff + "x"};
+  for (const auto& key : keys)
+    ASSERT_EQ(Run({"SET", key, "value"}).response, "+OK\r\n");
+  const auto first = NextScanCursor(Run({"SCAN", "0", "MATCH", "*", "COUNT", "1"}).response, {""});
+  // 无效 COUNT 不消耗游标，之后仍能用包含 NUL 的起点和前缀续扫。
+  const auto maximum = std::to_string(std::numeric_limits<std::size_t>::max());
+  EXPECT_EQ(Run({"SCAN", first, "COUNT", maximum}).response, "-ERR invalid COUNT\r\n");
+  EXPECT_EQ(Run({"SCAN", first, "MATCH", std::string("a\0*", 3U)}).response,
+            ScanReply("0", {binary}));
+  EXPECT_EQ(Run({"SCAN", "0", "MATCH", carry + "*"}).response, ScanReply("0", {carry, carry + "x"}));
+  const auto next = NextScanCursor(Run({"SCAN", "0", "MATCH", ff + "*", "COUNT", "1"}).response,
+                                   {ff});
+  EXPECT_EQ(Run({"SCAN", next, "MATCH", ff + "*"}).response, ScanReply("0", {ff + "x"}));
+  EXPECT_EQ(Run({"SCAN", "18446744073709551615"}).response, "-ERR invalid or expired cursor\r\n");
+  EXPECT_EQ(Run({"SCAN", "18446744073709551616"}).response, "-ERR invalid cursor\r\n");
+
+  // TTL 设为零，让真实过期路径不依赖休眠或调度时序。
+  CommandDispatcher::ScanCursorOptions options;
+  options.ttl = std::chrono::seconds::zero();
+  const std::string section = "# Raft\r\nnode_id:7\r\nrole:leader\r\n";
+  dispatcher_ = std::make_unique<CommandDispatcher>(
+      db_.get(), nullptr, [section] { return section; }, options);
+  const auto expired = NextScanCursor(Run({"SCAN", "0", "COUNT", "1"}).response, {""});
+  EXPECT_EQ(Run({"SCAN", expired}).response, "-ERR invalid or expired cursor\r\n");
+
+  // INFO 保留游标错误计数，并在 Stats 后追加注入的分节。单独查询只返回目标节。
+  const auto info = Run({"INFO"}).response;
+  EXPECT_NE(info.find("error_count:1\r\n\r\n" + section), std::string::npos);
+  EXPECT_EQ(Run({"INFO", "rAfT"}).response, resp::EncodeBulkString(section));
+  EXPECT_EQ(Run({"INFO", "STATS"}).response.find("# Raft"), std::string::npos);
+}
+
+// 三个未消费游标争用两个名额，只淘汰最早登记的游标。改变前缀时取剩余区间的交集。
+TEST_F(RespDispatcherTest, ScanCursorEvictionAndChangedPrefix) {
+  CommandDispatcher::ScanCursorOptions options;
+  options.max_cursors = 2U;
+  dispatcher_ = std::make_unique<CommandDispatcher>(db_.get(), nullptr, nullptr, options);
+  for (const auto* key : {"a", "b", "c"})
+    ASSERT_EQ(Run({"SET", key, "value"}).response, "+OK\r\n");
+  const auto oldest = NextScanCursor(Run({"SCAN", "0", "COUNT", "1"}).response, {"a"});
+  const auto second = NextScanCursor(Run({"SCAN", "0", "COUNT", "1"}).response, {"a"});
+  const auto newest = NextScanCursor(Run({"SCAN", "0", "COUNT", "2"}).response, {"a", "b"});
+  EXPECT_EQ(Run({"SCAN", oldest}).response, "-ERR invalid or expired cursor\r\n");
+  EXPECT_EQ(Run({"SCAN", second, "MATCH", "c*"}).response, ScanReply("0", {"c"}));
+  EXPECT_EQ(Run({"SCAN", newest, "MATCH", "b*"}).response, ScanReply("0", {}));
+  EXPECT_EQ(Run({"SCAN", newest}).response, "-ERR invalid or expired cursor\r\n");
+}
+
+// 两个请求竞争同一游标，必须恰有一个能取到下一页。
+TEST_F(RespDispatcherTest, ScanCursorConsumedOnceAcrossThreads) {
+  ASSERT_EQ(Run({"SET", "a", "1"}).response, "+OK\r\n");
+  ASSERT_EQ(Run({"SET", "b", "2"}).response, "+OK\r\n");
+  const auto cursor = NextScanCursor(Run({"SCAN", "0", "COUNT", "1"}).response, {"a"});
+  std::string other;
+  std::thread worker([&] { other = Run({"SCAN", cursor}).response; });
+  const auto local = Run({"SCAN", cursor}).response;
+  worker.join();
+  const auto page = ScanReply("0", {"b"});
+  const std::string error = "-ERR invalid or expired cursor\r\n";
+  EXPECT_TRUE((local == page && other == error) || (local == error && other == page));
 }
 
 // 错误参数不落入存储；未知命令和包含换行的命令名都只产生一个错误帧。
@@ -248,6 +349,8 @@ TEST_F(RespDispatcherTest, InfoHandshakeAndQuit) {
        "block_cache_hit_rate:", "set_count:1\r\n", "info_count:1\r\n"})
     EXPECT_NE(info.find(field), std::string::npos) << field;
   EXPECT_EQ(Run({"INFO", "stats"}).response.find("# Storage"), std::string::npos);
+  EXPECT_EQ(info.find("# Raft"), std::string::npos);
+  EXPECT_EQ(Run({"INFO", "RAFT"}).response, resp::EncodeBulkString("# Raft\r\nmode:standalone\r\n"));
   EXPECT_EQ(Run({"COMMAND"}).response, "*0\r\n");
   EXPECT_EQ(Run({"COMMAND", "DOCS"}).response, "*0\r\n");
   EXPECT_EQ(Run({"CLIENT", "SETINFO", "LIB-NAME", "redis-cli"}).response, "+OK\r\n");

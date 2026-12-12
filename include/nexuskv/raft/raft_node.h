@@ -57,7 +57,7 @@ struct RaftStatus {
   std::string apply_error;  // 正常时为空，状态机停止应用时保留首次失败原因。
 };
 
-// engine 必须存活到 Stop 返回；外部调用及写回调必须在节点析构前结束。
+// engine 必须存活到 Stop 返回；外部调用及 RESP 回调必须在节点析构前结束。
 // Open 不启动线程，RPC 入口也可在 Start 前用于协议验证；Stop 后不支持重启。
 class RaftNode {
  public:
@@ -77,6 +77,8 @@ class RaftNode {
                  std::string* redirect_leader_addr = nullptr,
                  std::uint64_t timeout_ms = 3000);
   WriteHandler MakeRespWriteHandler(std::uint64_t propose_timeout_ms = 3000);
+  // 每次执行 INFO 时采样当前状态，服务启动后发生的选举和应用进度均可见。
+  InfoProvider MakeRespInfoProvider() const;
   RequestVoteReply HandleRequestVote(const RequestVoteArgs& args);
   AppendEntriesReply HandleAppendEntries(const AppendEntriesArgs& args);
 

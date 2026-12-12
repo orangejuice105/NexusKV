@@ -15,14 +15,16 @@
 
 namespace nexuskv {
 
-// engine 的生命周期须覆盖服务停机；传入写钩子即可将 SET/DEL 交给 Raft。
+// engine 和回调所引用的对象均须存活到服务停机、在途请求处理完毕。
 class RespServer {
  public:
   // 直接复用 command_dispatcher.h 已有的命名空间级别别名，不重复定义签名。
   using WriteHandler = nexuskv::WriteHandler;
+  using InfoProvider = nexuskv::InfoProvider;
   RespServer(DbEngine* engine, const TcpServerOptions& tcp_options = {},
              WriteHandler write_handler = nullptr,
-             const RespParserOptions& parser_options = {});
+             const RespParserOptions& parser_options = {},
+             InfoProvider raft_info_provider = nullptr);
   ~RespServer();
   RespServer(const RespServer&) = delete;
   RespServer& operator=(const RespServer&) = delete;

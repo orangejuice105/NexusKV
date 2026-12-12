@@ -191,7 +191,8 @@ class ThreeNodeCluster : public ::testing::Test {
     tcp.port = node.resp_port;
     tcp.io_threads = 1U;
     tcp.idle_timeout_ms = 0;
-    node.resp = std::make_unique<RespServer>(node.db.get(), tcp, node.raft->MakeRespWriteHandler());
+    node.resp = std::make_unique<RespServer>(node.db.get(), tcp, node.raft->MakeRespWriteHandler(),
+                                             RespParserOptions{}, node.raft->MakeRespInfoProvider());
     return node.resp->Start();
   }
   void StopNode(std::size_t index) {
@@ -256,6 +257,15 @@ TEST_F(ThreeNodeCluster, ElectsSingleLeaderAndReplicatesWritesOverRealRespTcp) {
   ASSERT_EQ(SendResp(leader, {"DEL", "k2", "missing"}), ":1\r\n");
   ASSERT_TRUE(WaitAllRunningApplied(nodes_[leader].raft->GetStatus().last_applied));
   for (std::size_t index = 0U; index < nodes_.size(); ++index) {
+    // 通过真实客户端检查本节点角色及选举后获知的 Leader 地址，覆盖两个 Follower。
+    const auto info = SendResp(index, {"INFO", "RAFT"});
+    EXPECT_NE(info.find("\r\n# Raft\r\n"), std::string::npos) << info;
+    EXPECT_NE(info.find("\r\nnode_id:" + std::to_string(index + 1U) + "\r\n"), std::string::npos);
+    const auto role = index == leader ? "\r\nrole:leader\r\n" : "\r\nrole:follower\r\n";
+    EXPECT_NE(info.find(role), std::string::npos) << info;
+    EXPECT_NE(info.find("\r\nleader_client_addr:" + ClientAddress(leader) + "\r\n"),
+              std::string::npos) << info;
+    EXPECT_NE(info.find("\r\napply_error:\r\n"), std::string::npos) << info;
     EXPECT_EQ(SendResp(index, {"GET", "k1"}), Bulk("v1"));
     EXPECT_EQ(SendResp(index, {"GET", "bin_key"}), Bulk(binary));
     EXPECT_EQ(SendResp(index, {"GET", "k2"}), "$-1\r\n");

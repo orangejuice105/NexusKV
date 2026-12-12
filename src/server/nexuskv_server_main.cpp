@@ -203,7 +203,8 @@ int main(int argc, char* argv[]) {
     }
   }
   nexuskv::RespServer server(engine.get(), tcp,
-      raft_node ? raft_node->MakeRespWriteHandler() : nexuskv::WriteHandler{});
+      raft_node ? raft_node->MakeRespWriteHandler() : nexuskv::WriteHandler{}, {},
+      raft_node ? raft_node->MakeRespInfoProvider() : nexuskv::InfoProvider{});
   status = server.Start();
   if (!status.ok()) {
     std::cerr << "启动服务失败: " << status.ToString() << '\n';

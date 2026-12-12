@@ -25,10 +25,31 @@ std::string Upper(std::string_view text) {
   return result;
 }
 
-bool ParseSize(std::string_view text, std::size_t* value) {
+// 游标固定为 64 位，COUNT 按平台的 size_t 解析，分别检查溢出。
+template <typename Integer>
+bool ParseUnsigned(std::string_view text, Integer* value) {
   if (text.empty() || text.front() < '0' || text.front() > '9') return false;
   const auto parsed = std::from_chars(text.data(), text.data() + text.size(), *value);
   return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+}
+
+// 从右向左进位并丢弃末尾的 0xff，得到字节序上紧邻整个前缀范围的开上界。
+// 空前缀和全 0xff 前缀都延伸到键空间末尾，空串正是引擎的无上界标记。
+std::string PrefixUpperBound(std::string_view prefix) {
+  for (std::size_t size = prefix.size(); size > 0U; --size) {
+    const auto byte = static_cast<unsigned char>(prefix[size - 1U]);
+    if (byte < 0xffU) {
+      std::string end(prefix.substr(0U, size));
+      end.back() = static_cast<char>(byte + 1U);
+      return end;
+    }
+  }
+  return {};
+}
+
+DispatchResult ScanReply(std::uint64_t cursor, const std::vector<std::string>& keys) {
+  return {resp::EncodeArrayHeader(2U) + resp::EncodeBulkString(std::to_string(cursor)) +
+          resp::EncodeStringArray(keys), false};
 }
 
 void AppendCounter(std::string_view name, std::uint64_t value, std::string* text) {
@@ -38,8 +59,17 @@ void AppendCounter(std::string_view name, std::uint64_t value, std::string* text
 
 }  // 匿名命名空间
 
-CommandDispatcher::CommandDispatcher(DbEngine* engine, WriteHandler write_handler)
-    : engine_(engine), write_handler_(std::move(write_handler)) {}
+CommandDispatcher::CommandDispatcher(DbEngine* engine, WriteHandler write_handler,
+                                     InfoProvider raft_info_provider)
+    : CommandDispatcher(engine, std::move(write_handler), std::move(raft_info_provider),
+                        ScanCursorOptions{}) {}
+
+CommandDispatcher::CommandDispatcher(DbEngine* engine, WriteHandler write_handler,
+                                     InfoProvider raft_info_provider, ScanCursorOptions scan_options)
+    : engine_(engine), write_handler_(std::move(write_handler)),
+      raft_info_provider_(std::move(raft_info_provider)),
+      scan_options_{std::max(std::size_t{1}, scan_options.max_cursors),
+                    std::max(ScanClock::duration::zero(), scan_options.ttl)} {}
 
 DispatchResult CommandDispatcher::Error(std::string_view message) {
   error_count_.fetch_add(1U, std::memory_order_relaxed);
@@ -144,13 +174,49 @@ DispatchResult CommandDispatcher::DispatchWrite(const RespCommand& command,
   return {resp::EncodeInteger(deleted), false};
 }
 
+void CommandDispatcher::PruneScanCursorsLocked(ScanClock::time_point now, std::size_t limit) {
+  // 只需检查表头；登记新游标时，limit 会预留一个空位。
+  while (!cursors_.empty() && (cursors_.front().expires_at <= now || cursors_.size() > limit)) {
+    cursor_index_.erase(cursors_.front().id);
+    cursors_.pop_front();
+  }
+}
+
+bool CommandDispatcher::ConsumeScanCursor(std::uint64_t id, std::string* next_key) {
+  std::lock_guard<std::mutex> lock(cursors_mu_);
+  PruneScanCursorsLocked(ScanClock::now(), scan_options_.max_cursors);
+  const auto found = cursor_index_.find(id);
+  if (found == cursor_index_.end()) return false;
+  // 查找与消费不可分割，同一游标被并发提交时只有一次能取得起始键。
+  *next_key = std::move(found->second->next_key);
+  cursors_.erase(found->second);
+  cursor_index_.erase(found);
+  return true;
+}
+
+std::uint64_t CommandDispatcher::StoreScanCursor(std::string next_key) {
+  std::lock_guard<std::mutex> lock(cursors_mu_);
+  const auto now = ScanClock::now();
+  PruneScanCursorsLocked(now, scan_options_.max_cursors - 1U);
+  // 即使编号回绕也跳过结束标记和表中尚未消费的编号。
+  std::uint64_t id;
+  do {
+    id = next_cursor_id_++;
+  } while (id == 0U || cursor_index_.count(id) != 0U);
+  const auto latest = ScanClock::time_point::max();
+  const auto expires_at = now > latest - scan_options_.ttl ? latest : now + scan_options_.ttl;
+  const auto entry = cursors_.insert(cursors_.end(), {id, std::move(next_key), expires_at});
+  cursor_index_.emplace(id, entry);
+  return id;
+}
+
 DispatchResult CommandDispatcher::DispatchScan(const RespCommand& command) {
   const auto& args = command.args;
   if (args.size() < 2U) return WrongArity("scan");
-  std::size_t cursor = 0;
-  if (!ParseSize(args[1], &cursor)) return Error("invalid cursor");
+  std::uint64_t cursor = 0;
+  if (!ParseUnsigned(args[1], &cursor)) return Error("invalid cursor");
   std::size_t count = 10U;
-  std::string prefix;
+  std::string_view prefix = "";
   bool has_match = false;
   bool has_count = false;
   for (std::size_t index = 2U; index < args.size();) {
@@ -158,7 +224,9 @@ DispatchResult CommandDispatcher::DispatchScan(const RespCommand& command) {
     const std::string option = Upper(args[index]);
     const std::string& value = args[index + 1U];
     if (option == "COUNT" && !has_count) {
-      if (!ParseSize(value, &count) || count == 0U) return Error("invalid COUNT");
+      // 多读一条探测下一页，禁止 count + 1 回绕到引擎的无限制标记 0。
+      if (!ParseUnsigned(value, &count) || count == 0U ||
+          count == std::numeric_limits<std::size_t>::max()) return Error("invalid COUNT");
       has_count = true;
     } else if (option == "MATCH" && !has_match) {
       // 本阶段只支持字面前缀加一个尾部星号；拒绝其他 glob，避免静默误匹配。
@@ -166,33 +234,37 @@ DispatchResult CommandDispatcher::DispatchScan(const RespCommand& command) {
           value.find_first_of("*?[]\\") != value.size() - 1U) {
         return Error("MATCH requires a literal prefix followed by '*'");
       }
-      prefix = value.substr(0U, value.size() - 1U);
+      prefix = std::string_view(value).substr(0U, value.size() - 1U);
       has_match = true;
     } else {
       return Error("syntax error");
     }
     index += 2U;
   }
-  // 游标表示有序键序列的下一下标，采用客户端可原样传回的十进制字符串。
-  // 当前引擎没有可持久保留的迭代器，每页重读此前的键；跨页不持有快照。
-  // 多读一个键判定结束；所有加法在调用引擎前检查，COUNT 永不变成无限扫描的 0。
-  const std::size_t maximum = std::numeric_limits<std::size_t>::max();
-  if (cursor == maximum || count >= maximum - cursor) return Error("cursor or COUNT is too large");
   if (engine_ == nullptr) return Error("storage engine is unavailable");
-  const std::size_t page_end = cursor + count;
-  std::vector<std::pair<std::string, std::string>> rows;
-  const Status status = engine_->Scan(ReadOptions{}, "", "", page_end + 1U, &rows);
-  if (!status.ok()) return Error(status.ToString());
-  std::vector<std::string> keys;
-  const std::size_t end = std::min(page_end, rows.size());
-  // MATCH 在分页后过滤，因此允许非终止页为空，符合 Redis SCAN 的遍历方式。
-  for (std::size_t index = cursor; index < end; ++index) {
-    if (rows[index].first.compare(0U, prefix.size(), prefix) == 0) keys.push_back(rows[index].first);
+  // 所有参数通过校验后才消费旧游标。续扫时即使更换 MATCH，也不会向前回退。
+  std::string next_key;
+  if (cursor != 0U && !ConsumeScanCursor(cursor, &next_key)) {
+    return Error("invalid or expired cursor");
   }
-  const std::string next = rows.size() > page_end ? std::to_string(page_end) : "0";
-  // 外层严格为两个元素；内部数组只有键，绝不混入存储值。
-  return {resp::EncodeArrayHeader(2U) + resp::EncodeBulkString(next) +
-          resp::EncodeStringArray(keys), false};
+  const std::string_view start_key = std::max(prefix, std::string_view(next_key));
+  const std::string end_key = PrefixUpperBound(prefix);
+  if (!end_key.empty() && start_key >= end_key) return ScanReply(0U, {});
+
+  ReadOptions read_opts;
+  read_opts.fill_cache = false;  // 避免一次性扫描挤走缓存中的热点块。
+  std::vector<std::pair<std::string, std::string>> rows;
+  const Status status = engine_->Scan(read_opts, start_key, end_key, count + 1U, &rows);
+  if (!status.ok()) return Error(status.ToString());
+  const std::size_t page_size = std::min(count, rows.size());
+  std::vector<std::string> keys;
+  keys.reserve(page_size);
+  for (std::size_t index = 0U; index < page_size; ++index) {
+    keys.push_back(std::move(rows[index].first));
+  }
+  // 记录首个未返回的键，已返回键被删除时，下一页的起点仍然准确。
+  const auto next_cursor = rows.size() > count ? StoreScanCursor(std::move(rows[count].first)) : 0U;
+  return ScanReply(next_cursor, keys);
 }
 
 DispatchResult CommandDispatcher::DispatchInfo(const RespCommand& command) {
@@ -233,6 +305,12 @@ DispatchResult CommandDispatcher::DispatchInfo(const RespCommand& command) {
     AppendCounter("scan_count", stats.scan_count, &text);
     AppendCounter("info_count", stats.info_count, &text);
     AppendCounter("error_count", stats.error_count, &text);
+  }
+  if ((all || section == "RAFT") && raft_info_provider_) {
+    if (!text.empty()) text += "\r\n";  // Stats 已有行尾，再补一个 CRLF 分隔两节。
+    text += raft_info_provider_();
+  } else if (section == "RAFT") {
+    text += "# Raft\r\nmode:standalone\r\n";
   }
   return {resp::EncodeBulkString(text), false};
 }

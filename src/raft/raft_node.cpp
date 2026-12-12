@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <exception>
 #include <limits>
+#include <locale>
 #include <set>
+#include <sstream>
 #include <string_view>
 #include <utility>
 
@@ -68,6 +70,15 @@ std::string Upper(std::string_view text) {
     if (byte >= 'a' && byte <= 'z') byte = static_cast<char>(byte - 'a' + 'A');
   }
   return result;
+}
+
+const char* RoleName(RaftRole role) {
+  switch (role) {
+    case RaftRole::kFollower: return "follower";
+    case RaftRole::kCandidate: return "candidate";
+    case RaftRole::kLeader: return "leader";
+  }
+  return "unknown";
 }
 }  // namespace
 
@@ -193,6 +204,33 @@ RaftStatus RaftNode::GetStatus() const {
           leader_client_addr_, log_store_->LastIndex(), log_store_->LastTerm(),
           commit_index_, last_applied_,
           apply_error_.ok() ? std::string{} : apply_error_.ToString()};
+}
+
+InfoProvider RaftNode::MakeRespInfoProvider() const {
+  return [this] {
+    // 同一节只取一次快照，格式化时已释放共识锁。
+    auto status = GetStatus();
+    // 地址和错误消息可能含有换行，避免它们在 INFO 正文中产生额外字段。
+    for (auto* value : {&status.leader_client_addr, &status.apply_error}) {
+      for (char& byte : *value) {
+        if (byte == '\r' || byte == '\n') byte = ' ';
+      }
+    }
+    std::ostringstream info;
+    info.imbue(std::locale::classic());
+    info << "# Raft\r\n"
+         << "node_id:" << status.node_id << "\r\n"
+         << "role:" << RoleName(status.role) << "\r\n"
+         << "current_term:" << status.current_term << "\r\n"
+         << "leader_id:" << status.leader_id << "\r\n"
+         << "leader_client_addr:" << status.leader_client_addr << "\r\n"
+         << "last_log_index:" << status.last_log_index << "\r\n"
+         << "last_log_term:" << status.last_log_term << "\r\n"
+         << "commit_index:" << status.commit_index << "\r\n"
+         << "last_applied:" << status.last_applied << "\r\n"
+         << "apply_error:" << status.apply_error << "\r\n";
+    return info.str();
+  };
 }
 
 void RaftNode::ResetElectionDeadlineLocked() {

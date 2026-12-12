@@ -80,22 +80,22 @@ flowchart TB
 ```
 
 ### 1. LSM-Tree 存储内核：顺序写、无锁读快照与安全文件回收
-- **写入与崩溃恢复**：所有写入严格遵循 `WAL -> MemTable` 顺序，每条记录采用小端序编码并附 Masked CRC32C 校验；支持 `kSyncEveryWrite`（每条 `fdatasync`）与 `kPeriodicFlush`（字节/时间阈值批量刷盘）两档持久策略。重启恢复时仅对尾部半写执行 `ftruncate` 安全截断，文件中间位翻转则显式报 `Corruption`，杜绝静默丢数。
+- **写入与崩溃恢复**：所有写入严格遵循 `WAL -> MemTable` 顺序，每条记录采用小端序编码并附 Masked CRC32C 校验；支持 `kSyncEveryWrite`（每条 `fdatasync`）与 `kPeriodicFlush`（字节/时间阈值批量刷盘）两档持久策略。数据目录在打开时获取独占 `LOCK` 文件（进程内 `st_dev/st_ino` 锁表 + 跨进程 `flock`），防止同目录并发打开破坏元数据；重启恢复时仅对确认无后续有效记录的尾部半写执行 `ftruncate` 安全截断，文件中间长度或载荷位翻转则显式报 `Corruption`，杜绝静默丢数。
 - **读写分离与引用计数**：`DbEngine::Get` 与 `Scan` 仅在获取 `ReadSnapshot` 时极短暂持锁，拷贝 `active_mem_`、`immutable_mem_` 与不可变 `const Version` 的 `shared_ptr` 及快照序号后立即放锁，后续内存查找与磁盘 I/O 全程无锁。活跃跳表支持单写多读原子发布；后台 `Compaction` 原子切换 `MANIFEST` 后，旧 `SSTable` 在所有历史读者退出、引用计数归零时才物理删除。
 - **读放大治理**：采用 `InternalKey(user_key, seq_no 56b, value_type 8b)` 按键升序、序号降序排列，删除以墓碑标记并在最底层 `Compaction` 物理回收防旧值复活；配合每表 `10 bits/key` 双哈希 `BloomFilter` 与 16 分片 `ShardedLruCache`，将热点读与不存在键查询压降至亚微秒级。
 
 ### 2. Multi-Reactor 网络层与解耦写通道
 - **One-Loop-Per-Thread**：`MainReactor` 专职接收连接并处理 `EMFILE` 退避，轮询派发至 `SubReactor` 线程池。每条连接的读写缓冲区、流式解析器与 `timerfd` 驱动的 $O(1)$ `TimingWheel` 空闲超时均绑定在所属 I/O 线程内串行执行，避免锁竞争与跨线程关连接引发的 UAF。
 - **流式二进制安全 RESP2**：`RespParser` 以有限状态机增量解析 Multi-Bulk 与 Inline 协议，按 `$len` 精确读取任意包含 `\0` 与 `\r\n` 的二进制键值，内置参数数与单帧字节上限防御 OOM DoS；`RespServer` 在单次读事件中循环消费粘包/Pipeline 命令并合并回写。
-- **可插拔写通道与传输复用**：`CommandDispatcher` 通过 `WriteHandler` 回调将写命令执行策略与协议层彻底解耦——单机模式直写 `DbEngine`，集群模式直接注入 `RaftNode::MakeRespWriteHandler()`；同时 Raft 内部 `PeerRpcServer` 直接复用底层 `TcpServer`，避免维护两套网络引擎。
+- **可插拔通道、键游标扫描与传输复用**：`CommandDispatcher` 通过 `WriteHandler` 与 `InfoProvider` 回调将写路由和状态观测（`INFO` / `INFO RAFT`）与协议层彻底解耦——单机模式直写 `DbEngine`，集群模式注入 `RaftNode` 回调；`SCAN` 使用带容量上限与 TTL 的键游标表、前缀上界裁剪与 `fill_cache=false`，避免删键跳读与全量扫描污染热点缓存；同时 Raft 内部 `PeerRpcServer` 直接复用底层 `TcpServer`，避免维护两套网络引擎。
 
 ### 3. 3 节点 Raft 共识与确定性停机
-- **严格共识安全**：持久化存储 `currentTerm`、`votedFor`（`raft_meta.tmp -> Sync -> Rename -> SyncDir` 原子替换）与 1-based 日志（`raft_log.wal`）。完整实现投票先落盘、日志最新度选举限制、MIT 6.824 冲突快速回退（`conflict_term` / `conflict_index`）、防乱序旧前缀误截断以及 Raft Figure 8 提交规则（仅凭当前任期日志带动多数派提交）。
-- **状态机分离与优雅停机**：节点间通过 20 字节定长头 + Masked CRC32C 轻量二进制帧通信；已提交日志由独立单线程 `ApplierLoop` 在锁外顺序应用至 `DbEngine`。集群进程由主线程 `sigwait` 接管退出信号，严格按 `RaftNode::Stop -> RespServer::Stop -> 销毁 Raft -> DbEngine::Close` 顺序退出，既立即唤醒在途写提案防止停机卡顿，又保证网络线程完全退出前不释放回调引用的 Raft 对象。
+- **严格共识安全**：持久化存储 `currentTerm`、`votedFor`（`raft_meta.tmp -> Sync -> Rename -> SyncDir` 原子替换）、目录独占 `LOCK` 与 1-based 日志（`raft_log.wal`）。完整实现投票先落盘、日志最新度选举限制、MIT 6.824 冲突快速回退（`conflict_term` / `conflict_index`）、防乱序旧前缀误截断、Raft Figure 8 提交规则及新 Leader 自动提交本任期 `kNoop`（保障全集群重启后无需客户端写入即可收敛）。
+- **状态机保护、分批复制与优雅停机**：节点间通过 20 字节定长头 + Masked CRC32C 轻量二进制帧通信，日志复制按条数与字节预算分批发送；已提交日志由独立单线程 `ApplierLoop` 在锁外顺序应用至 `DbEngine`，若存储应用失败则立刻锁存错误并退出 Leader 角色，绝不跳过失败条目继续推进 `last_applied`。集群进程由主线程 `sigwait` 接管退出信号，严格按 `RaftNode::Stop -> RespServer::Stop -> 销毁 Raft -> DbEngine::Close` 顺序退出，既立即唤醒在途写提案防止停机卡顿，又保证网络线程完全退出前不释放回调引用的 Raft 对象。
 
 ### 4. 故障注入与全量 Sanitizer 门禁
 - 全部存储与 Raft 文件操作均收敛在 `FileSystem` 抽象接口之下；测试套件通过 `FaultInjectionFs` 确定性注入部分写、写/同步 `EIO`、重命名失败与掉电丢页缓存，并结合 `fork() + SIGKILL` 验证真实强杀恢复。
-- 全部 **242 项**单元、故障注入与真实 TCP 集群集成测试在 GitHub Actions 中持续执行 **Debug (`-Werror`)**、**ASan + UBSan**、**TSan** 与 **Release (`-O3`)** 四套验证矩阵。
+- 全部 **258 项**单元、故障注入与真实 TCP 集群集成测试在 GitHub Actions 中持续执行 **Debug (`-Werror`)**、**ASan + UBSan**、**TSan** 与 **Release (`-O3`)** 四套验证矩阵。
 
 ---
 
@@ -199,10 +199,15 @@ int main() {
 ## 测试、Sanitizers 与压测复现
 
 ```bash
-# Debug + -Werror 全量 242 项测试
+# Debug + -Werror 全量 258 项测试
 cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug -DNEXUSKV_WERROR=ON
 cmake --build build-debug -j"$(nproc)"
 ctest --test-dir build-debug --output-on-failure
+
+# Release -O3 + -Werror 全量测试与压测
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DNEXUSKV_BUILD_TESTS=ON -DNEXUSKV_WERROR=ON
+cmake --build build-release -j"$(nproc)"
+ctest --test-dir build-release --output-on-failure
 
 # ASan + UBSan 内存安全与未定义行为检查
 cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \

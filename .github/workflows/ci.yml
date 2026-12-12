@@ -57,7 +57,7 @@ jobs:
         run: setarch "$(uname -m)" -R ctest --test-dir build-tsan --output-on-failure
 
   release-smoke:
-    name: Release -O3 + Benchmark Smoke
+    name: Release -O3 + CTest + Benchmark Smoke
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -65,9 +65,11 @@ jobs:
         run: >
           cmake -S . -B build-release
           -DCMAKE_BUILD_TYPE=Release
-          -DNEXUSKV_BUILD_TESTS=OFF
+          -DNEXUSKV_BUILD_TESTS=ON
           -DNEXUSKV_WERROR=ON
-      - name: Build Release Binaries
+      - name: Build Release Targets
         run: cmake --build build-release -j"$(nproc)"
+      - name: Run Full Test Suite (Release -O3)
+        run: ctest --test-dir build-release --output-on-failure
       - name: Storage Benchmark Smoke (seed=1096)
         run: ./build-release/nexuskv_storage_bench --seed=1096 --scale=small

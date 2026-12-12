@@ -11,6 +11,24 @@ namespace nexuskv {
 namespace {
 using Clock = std::chrono::steady_clock;
 
+// 与 EncodeAppendEntriesArgs 的线格式一致。固定部分包含地址长度和条目数，
+// 每条日志另含索引、任期和命令长度，均计入帧的负载预算。
+constexpr std::size_t kAppendEntriesFixedBytes = 44U;
+constexpr std::size_t kEntryFixedBytes = 20U;
+constexpr std::size_t kMaxBatchPayloadBytes = 4U * 1024U * 1024U;
+
+// 客户提案与新任期空操作共用落盘前检查，确保单条日志能独立装入复制帧。
+Status EncodeReplicableCommand(const RaftKvCommand& cmd, std::string_view leader_addr,
+                               std::string* encoded) {
+  const Status status = EncodeRaftKvCommand(cmd, encoded);
+  if (!status.ok()) return status;
+  if (kAppendEntriesFixedBytes + leader_addr.size() + kEntryFixedBytes +
+      encoded->size() > kRaftMaxBodyBytes) {
+    return Status::InvalidArgument("单条 Raft 命令超过复制帧上限");
+  }
+  return Status::OK();
+}
+
 // GCC 11 的 libtsan 只拦截 pthread_cond_timedwait（system_clock），
 // 尚未拦截 glibc 2.34+ 的 pthread_cond_clockwait（steady_clock）。
 // 这里仍以 steady_clock 判定期限（防止系统时钟跳变），但每次最多按短切片
@@ -173,7 +191,8 @@ RaftStatus RaftNode::GetStatus() const {
   std::lock_guard<std::mutex> lock(mu_);
   return {config_.node_id, role_, current_term_, voted_for_, leader_id_,
           leader_client_addr_, log_store_->LastIndex(), log_store_->LastTerm(),
-          commit_index_, last_applied_};
+          commit_index_, last_applied_,
+          apply_error_.ok() ? std::string{} : apply_error_.ToString()};
 }
 
 void RaftNode::ResetElectionDeadlineLocked() {
@@ -202,7 +221,9 @@ Status RaftNode::BecomeFollowerLocked(std::uint64_t term, std::uint32_t leader_i
 
 RequestVoteReply RaftNode::HandleRequestVote(const RequestVoteArgs& args) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (stopped_ || args.term < current_term_) return {current_term_, false};
+  if (stopped_ || !apply_error_.ok() || args.term < current_term_) {
+    return {current_term_, false};
+  }
   if (args.term > current_term_ &&
       !BecomeFollowerLocked(args.term, 0, "").ok()) return {current_term_, false};
   const auto my_term = log_store_->LastTerm();
@@ -272,7 +293,7 @@ AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) 
 }
 
 void RaftNode::BeginElectionLocked() {
-  if (current_term_ == std::numeric_limits<std::uint64_t>::max()) {
+  if (!apply_error_.ok() || current_term_ == std::numeric_limits<std::uint64_t>::max()) {
     ResetElectionDeadlineLocked();
     return;
   }
@@ -294,15 +315,32 @@ void RaftNode::BeginElectionLocked() {
 }
 
 void RaftNode::BecomeLeaderLocked() {
+  if (!apply_error_.ok()) {
+    role_ = RaftRole::kFollower;
+    return;
+  }
+  // 重启后即使没有客户写入，也要靠当前任期的日志提交此前的整个前缀。
+  // 先持久化空操作再发布 Leader 身份，失败时放弃本轮选举。
+  std::string noop_bytes;
+  const Status encoded = EncodeReplicableCommand(
+      RaftKvCommand{RaftCommandType::kNoop, {}, {}, {}}, config_.client_addr, &noop_bytes);
+  const auto prev_last = log_store_->LastIndex();
+  if (!encoded.ok() || prev_last == std::numeric_limits<std::uint64_t>::max() ||
+      !log_store_->AppendEntries({{prev_last + 1U, current_term_, std::move(noop_bytes)}}).ok()) {
+    role_ = RaftRole::kFollower;
+    ResetElectionDeadlineLocked();
+    return;
+  }
   role_ = RaftRole::kLeader;
   leader_id_ = config_.node_id;
   leader_client_addr_ = config_.client_addr;
   for (auto& peer : peers_) {
-    peer.next_index = log_store_->LastIndex() + 1U;
+    peer.next_index = prev_last + 1U;  // 首轮心跳直接携带空操作。
     peer.match_index = 0;
     peer.replication_needed = true;
     // 不清除旧任期的在途标记；等旧任务归还槽位后再发送，始终每 peer 至多一个。
   }
+  AdvanceLeaderCommitLocked();  // 单节点已满足多数派，立即唤醒应用线程。
   heartbeat_deadline_ = Clock::now();
   state_cv_.notify_all();
 }
@@ -355,7 +393,27 @@ void RaftNode::ScheduleAppendLocked(std::size_t peer_index) {
   args.leader_client_addr = config_.client_addr;
   args.prev_log_index = peer.next_index - 1U;
   args.prev_log_term = log_store_->TermAt(args.prev_log_index);
-  args.entries = log_store_->EntriesFrom(peer.next_index, 128U);
+  // 按需逐条取日志，避免先复制整批大值。首条允许独占一个完整帧，
+  // 后续条目受 4 MiB 预算限制，成功应答后从新的 next_index 继续追赶。
+  constexpr auto kBatchLimit = std::min(kMaxBatchPayloadBytes, kRaftMaxBodyBytes);
+  auto payload_bytes = kAppendEntriesFixedBytes + args.leader_client_addr.size();
+  for (auto index = peer.next_index; args.entries.size() < 128U; ++index) {
+    RaftLogEntry entry;
+    if (!log_store_->GetEntry(index, &entry)) break;
+    const auto entry_bytes = kEntryFixedBytes + entry.command.size();
+    const auto limit = args.entries.empty() ? kRaftMaxBodyBytes : kBatchLimit;
+    if (payload_bytes + entry_bytes > limit) {
+      if (args.entries.empty()) {
+        // 旧日志若连单条都无法复制，避免空心跳成功后原地忙循环。
+        peer.replication_needed = false;
+        return;
+      }
+      break;
+    }
+    payload_bytes += entry_bytes;
+    args.entries.push_back(std::move(entry));
+    if (payload_bytes >= kBatchLimit) break;
+  }
   args.leader_commit = commit_index_;
   peer.append_in_flight = true;
   peer.replication_needed = false;
@@ -461,6 +519,7 @@ Status RaftNode::ApplyCommand(const RaftLogEntry& entry, std::int64_t* deleted_c
   RaftKvCommand cmd;
   Status status = DecodeRaftKvCommand(entry.command, &cmd);
   if (!status.ok()) return status;
+  if (cmd.type == RaftCommandType::kNoop) return Status::OK();
   if (cmd.type == RaftCommandType::kSet) return engine_->Put(WriteOptions{}, cmd.key, cmd.value);
   for (const auto& key : cmd.del_keys) {
     std::string value;
@@ -477,8 +536,10 @@ Status RaftNode::ApplyCommand(const RaftLogEntry& entry, std::int64_t* deleted_c
 void RaftNode::ApplierLoop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (true) {
-    apply_cv_.wait(lock, [this] { return stopped_ || last_applied_ < commit_index_; });
-    if (stopped_) return;
+    apply_cv_.wait(lock, [this] {
+      return stopped_ || !apply_error_.ok() || last_applied_ < commit_index_;
+    });
+    if (stopped_ || !apply_error_.ok()) return;
     RaftLogEntry entry;
     if (!log_store_->GetEntry(last_applied_ + 1U, &entry)) {
       stopped_ = true;
@@ -491,6 +552,20 @@ void RaftNode::ApplierLoop() {
     std::int64_t deleted_count = 0;
     const Status apply_status = ApplyCommand(entry, &deleted_count);
     lock.lock();
+    if (!apply_status.ok()) {
+      // 已提交的命令可能只执行了一部分，不能越过它或向等待者承诺写入结果。
+      // 保留最后成功应用的索引，锁存错误后退出，防止后续日志造成副本分叉。
+      apply_error_ = apply_status;
+      if (role_ != RaftRole::kFollower) {
+        role_ = RaftRole::kFollower;
+        leader_id_ = 0;
+        leader_client_addr_.clear();
+      }
+      FailPendingLocked(Status::IOError("Raft 状态机应用失败，写入结果未定",
+                                        apply_status.ToString()));
+      state_cv_.notify_all();
+      return;
+    }
     last_applied_ = entry.index;
     const auto found = pending_proposals_.find(entry.index);
     if (found != pending_proposals_.end()) {
@@ -510,10 +585,18 @@ Status RaftNode::Propose(const RaftKvCommand& cmd, std::int64_t* deleted_count,
   const auto deadline = DeadlineAfter(timeout_ms);
   if (deleted_count != nullptr) *deleted_count = 0;
   if (redirect_leader_addr != nullptr) redirect_leader_addr->clear();
-  std::string encoded;
-  const Status encoded_status = EncodeRaftKvCommand(cmd, &encoded);
-  if (!encoded_status.ok()) return encoded_status;
   std::unique_lock<std::mutex> lock(mu_);
+  const auto apply_failure = [this] {
+    return Status::IOError("Raft 节点因状态机应用失败已停止服务", apply_error_.ToString());
+  };
+  if (!apply_error_.ok()) return apply_failure();
+  // 大值编码不占用共识锁，重新加锁后须再次检查期间发生的应用失败。
+  lock.unlock();
+  std::string encoded;
+  const Status encoded_status = EncodeReplicableCommand(cmd, config_.client_addr, &encoded);
+  if (!encoded_status.ok()) return encoded_status;
+  lock.lock();
+  if (!apply_error_.ok()) return apply_failure();
   if (redirect_leader_addr != nullptr) *redirect_leader_addr = leader_client_addr_;
   if (stopped_ || !started_ || role_ != RaftRole::kLeader) {
     return Status::Busy("本节点不是可用 Leader");

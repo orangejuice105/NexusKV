@@ -106,9 +106,9 @@ struct AppendEntriesReply {
   std::uint64_t conflict_term = 0;
 };
 
-enum class RaftCommandType : std::uint8_t { kSet = 1, kDel = 2 };
+enum class RaftCommandType : std::uint8_t { kSet = 1, kDel = 2, kNoop = 3 };
 
-// SET 只编码 key/value；DEL 只编码 del_keys，未使用的成员不参与编码。
+// SET 只编码 key/value，DEL 只编码 del_keys，内部空操作 kNoop 仅占一个类型字节。
 // 字符串允许空串、零字节及任意高位字节，不使用分隔符或 C 字符串约定。
 struct RaftKvCommand {
   RaftCommandType type = RaftCommandType::kSet;

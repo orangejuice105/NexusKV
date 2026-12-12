@@ -409,10 +409,18 @@ Status RaftLogStore::AppendEntries(const std::vector<RaftLogEntry>& entries) {
       offsets.size() > entry_offsets_.max_size() - entry_offsets_.size()) {
     return Status::InvalidArgument("Raft 日志条目数量超限");
   }
-  // 提前复制条目并预留内存，避免磁盘提交成功后再复制字符串或扩容。
+  // 写盘前按 1.5 倍扩容，避免逐条追加时反复搬移整个数组。
+  // 上面已检查所需总量，这里再限制额外增长量，防止越过 max_size()。
+  const auto reserve_for_append = [](auto& items, std::size_t added) {
+    const auto required = items.size() + added;
+    const auto capacity = items.capacity();
+    if (required <= capacity) return;
+    const auto growth = std::min(capacity / 2U, items.max_size() - capacity);
+    items.reserve(std::max(required, capacity + growth));
+  };
   std::vector<RaftLogEntry> staged(entries);
-  entries_.reserve(entries_.size() + staged.size());
-  entry_offsets_.reserve(entry_offsets_.size() + offsets.size());
+  reserve_for_append(entries_, staged.size());
+  reserve_for_append(entry_offsets_, offsets.size());
   for (const auto& entry : staged) {
     status = log_file_->Append(EncodeLogRecord(entry));
     if (!status.ok()) {

@@ -374,7 +374,8 @@ Status DecodeAppendEntriesReply(std::string_view data, AppendEntriesReply* out) 
 }
 
 Status EncodeRaftKvCommand(const RaftKvCommand& cmd, std::string* out) {
-  if (cmd.type != RaftCommandType::kSet && cmd.type != RaftCommandType::kDel) {
+  if (cmd.type != RaftCommandType::kSet && cmd.type != RaftCommandType::kDel &&
+      cmd.type != RaftCommandType::kNoop) {
     return Status::InvalidArgument("Raft KV 命令类型非法");
   }
   PayloadWriter writer;
@@ -382,7 +383,7 @@ Status EncodeRaftKvCommand(const RaftKvCommand& cmd, std::string* out) {
   if (cmd.type == RaftCommandType::kSet) {
     writer.String(cmd.key);
     writer.String(cmd.value);
-  } else {
+  } else if (cmd.type == RaftCommandType::kDel) {
     writer.Count(cmd.del_keys.size());
     for (const auto& key : cmd.del_keys) {
       writer.String(key);
@@ -419,9 +420,10 @@ Status DecodeRaftKvCommand(std::string_view data, RaftKvCommand* out) {
       }
       decoded.del_keys.push_back(std::move(key));
     }
-  } else {
+  } else if (decoded.type != RaftCommandType::kNoop) {
     return BadPayload();
   }
+  // kNoop 没有负载，类型码之后也不得夹带任何字节。
   if (!reader.Done()) {
     return BadPayload();
   }

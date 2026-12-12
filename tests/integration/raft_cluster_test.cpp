@@ -311,6 +311,43 @@ TEST_F(ThreeNodeCluster, KillLeaderFailoverAndOldLeaderRejoinCatchUp) {
   }
 }
 
+TEST_F(ThreeNodeCluster, FullClusterRestartConvergesLaggingNodeWithoutClientWrites) {
+  const auto leader = WaitForLeader();
+  ASSERT_LT(leader, nodes_.size());
+  ASSERT_EQ(SendResp(leader, {"SET", "k", "v1"}), "+OK\r\n");
+  ASSERT_TRUE(WaitAllRunningApplied(nodes_[leader].raft->GetStatus().last_applied));
+  for (std::size_t index = 0U; index < nodes_.size(); ++index) {
+    ASSERT_EQ(SendResp(index, {"GET", "k"}), Bulk("v1"));
+  }
+
+  // 让一个 Follower 停在 v1，只有仍在线的多数派拥有 v2。
+  const auto lagging = (leader + 1U) % nodes_.size();
+  const auto other = (leader + 2U) % nodes_.size();
+  StopNode(lagging);
+  ASSERT_EQ(SendResp(leader, {"SET", "k", "v2"}), "+OK\r\n");
+  const auto last_write = nodes_[leader].raft->GetStatus().last_applied;
+  ASSERT_TRUE(WaitAllRunningApplied(last_write));
+  ASSERT_EQ(SendResp(leader, {"GET", "k"}), Bulk("v2"));
+  ASSERT_EQ(SendResp(other, {"GET", "k"}), Bulk("v2"));
+  StopNode(other);
+  StopNode(leader);
+
+  // 先恢复落后节点。全组重启后不再写入，必须靠新任期空操作提交旧日志。
+  ASSERT_TRUE(StartNode(lagging).ok());
+  ASSERT_TRUE(StartNode(other).ok());
+  ASSERT_TRUE(StartNode(leader).ok());
+  const auto elected = WaitForLeader();
+  ASSERT_LT(elected, nodes_.size());
+  ASSERT_TRUE(WaitUntil([&] {
+    const auto state = nodes_[elected].raft->GetStatus();
+    return state.role == RaftRole::kLeader && state.commit_index > last_write;
+  }, 8000));
+  ASSERT_TRUE(WaitAllRunningApplied(nodes_[elected].raft->GetStatus().commit_index));
+  for (std::size_t index = 0U; index < nodes_.size(); ++index) {
+    EXPECT_EQ(SendResp(index, {"GET", "k"}), Bulk("v2")) << index;
+  }
+}
+
 TEST_F(ThreeNodeCluster, MinorityCannotCommitWritesWithoutQuorum) {
   const auto leader = WaitForLeader();
   ASSERT_LT(leader, nodes_.size());

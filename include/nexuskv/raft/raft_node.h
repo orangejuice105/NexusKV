@@ -54,6 +54,7 @@ struct RaftStatus {
   std::uint64_t last_log_term = 0;
   std::uint64_t commit_index = 0;
   std::uint64_t last_applied = 0;
+  std::string apply_error;  // 正常时为空，状态机停止应用时保留首次失败原因。
 };
 
 // engine 必须存活到 Stop 返回；外部调用及写回调必须在节点析构前结束。
@@ -131,6 +132,7 @@ class RaftNode {
   std::string leader_client_addr_;
   std::uint64_t commit_index_ = 0;
   std::uint64_t last_applied_ = 0;
+  Status apply_error_;  // 由 mu_ 保护，失败后锁存，禁止越过失败条目或参与选举。
   std::size_t quorum_ = 1;
   std::size_t votes_ = 0;
   std::mt19937_64 random_;

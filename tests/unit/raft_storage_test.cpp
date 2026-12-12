@@ -181,9 +181,21 @@ TEST(RaftRpcTest, BinaryKvCommandsRoundTripAndRejectBadTypes) {
   RaftKvCommand cmd;
   EXPECT_TRUE(DecodeRaftKvCommand(std::string("\0", 1), &cmd).IsCorruption());
   EXPECT_TRUE(DecodeRaftKvCommand(std::string("\x02\xff\xff\xff\xff", 5), &cmd).IsCorruption());
-  cmd.type = static_cast<RaftCommandType>(3);
+  cmd.type = static_cast<RaftCommandType>(4);
   std::string bytes;
   EXPECT_TRUE(EncodeRaftKvCommand(cmd, &bytes).IsInvalidArgument());
+}
+
+// 内部空操作只占一字节，解码时也必须严格消费全部输入。
+TEST(RaftRpcTest, NoopRoundTripsAndRejectsTrailingBytes) {
+  const RaftKvCommand noop{RaftCommandType::kNoop, {}, {}, {}};
+  std::string bytes;
+  ASSERT_TRUE(EncodeRaftKvCommand(noop, &bytes).ok());
+  ASSERT_EQ(bytes, std::string("\x03", 1U));
+  RaftKvCommand decoded;
+  ASSERT_TRUE(DecodeRaftKvCommand(bytes, &decoded).ok());
+  EXPECT_EQ(decoded.type, RaftCommandType::kNoop);
+  EXPECT_TRUE(DecodeRaftKvCommand(bytes + "x", &decoded).IsCorruption());
 }
 
 // 抢锁失败的实例不能清理当前实例的临时文件。Close 后即使原对象还在也能重开。
@@ -244,6 +256,19 @@ TEST_F(RaftStorageTest, MultipleBatchesSurvivePowerLossAndRestart) {
   EXPECT_TRUE(store_->EntriesFrom(4).empty());
   EXPECT_TRUE(store_->AppendEntries({{4, 3, "x"}, {6, 3, "bad"}}).IsInvalidArgument());
   ASSERT_TRUE(Reopen().ok()); ExpectEntries(store_->EntriesFrom(1), expected);
+}
+
+// 每次只追加一条，反复跨过容量边界，检查扩容前后的内存日志和重开后的磁盘日志。
+TEST_F(RaftStorageTest, RepeatedSingleAppendsSurviveReopen) {
+  ASSERT_TRUE(Reopen().ok());
+  std::vector<RaftLogEntry> expected;
+  for (std::uint64_t index = 1U; index <= 200U; ++index) {
+    expected.push_back({index, 1U, "value-" + std::to_string(index)});
+    ASSERT_TRUE(store_->AppendEntries({expected.back()}).ok()) << index;
+  }
+  ExpectEntries(store_->EntriesFrom(1U), expected);
+  ASSERT_TRUE(Reopen().ok());
+  ExpectEntries(store_->EntriesFrom(1U), expected);
 }
 
 // 冲突后缀截断后追加新任期日志，重启后必须逐字段一致；也验证清空整个日志。
